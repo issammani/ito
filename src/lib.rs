@@ -21,6 +21,7 @@ pub mod entropy;
 pub mod error;
 pub mod filesystem;
 pub mod inode;
+pub mod locality;
 pub mod mapping;
 pub mod memory;
 pub mod observer;

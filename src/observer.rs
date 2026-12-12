@@ -2,6 +2,7 @@
 
 use crate::access::AccessKind;
 use crate::inode::InodeId;
+use crate::locality::LocalityTracker;
 use crate::tracking::{AccessTracker, BlockKey};
 
 /// Observes logical filesystem operations.
@@ -37,9 +38,70 @@ impl AccessObserver for AccessTracker<'_> {
     }
 }
 
+impl AccessObserver for LocalityTracker<'_> {
+    fn record(&mut self, key: BlockKey, _kind: AccessKind) {
+        LocalityTracker::record(self, key);
+    }
+
+    fn remove_inode(&mut self, inode: InodeId) {
+        LocalityTracker::remove_inode(self, inode);
+    }
+}
+
+/// Combines two independent access observers.
+pub struct CombinedObserver<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> CombinedObserver<A, B> {
+    /// Creates a combined observer.
+    pub const fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+
+    /// Returns the first observer.
+    pub const fn first(&self) -> &A {
+        &self.first
+    }
+
+    /// Returns the second observer.
+    pub const fn second(&self) -> &B {
+        &self.second
+    }
+
+    /// Returns mutable access to the first observer.
+    pub fn first_mut(&mut self) -> &mut A {
+        &mut self.first
+    }
+
+    /// Returns mutable access to the second observer.
+    pub fn second_mut(&mut self) -> &mut B {
+        &mut self.second
+    }
+
+    /// Consumes the combined observer and returns its components.
+    pub fn into_parts(self) -> (A, B) {
+        (self.first, self.second)
+    }
+}
+
+impl<A: AccessObserver, B: AccessObserver> AccessObserver for CombinedObserver<A, B> {
+    fn record(&mut self, key: BlockKey, kind: AccessKind) {
+        self.first.record(key, kind);
+        self.second.record(key, kind);
+    }
+
+    fn remove_inode(&mut self, inode: InodeId) {
+        self.first.remove_inode(inode);
+        self.second.remove_inode(inode);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locality::{BlockPair, LocalityEntry};
     use crate::tracking::AccessEntry;
 
     #[test]
@@ -80,5 +142,53 @@ mod tests {
         AccessObserver::remove_inode(&mut tracker, 3);
 
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn combined_observer_records_both_histories() {
+        let mut access_entries = [AccessEntry::new(); 4];
+        let mut coaccess_entries = [LocalityEntry::new(); 4];
+
+        let mut observer = CombinedObserver::new(
+            AccessTracker::new(&mut access_entries),
+            LocalityTracker::new(&mut coaccess_entries),
+        );
+
+        let a = BlockKey::new(3, 0);
+        let b = BlockKey::new(3, 1);
+
+        observer.record(a, AccessKind::Read);
+        observer.record(b, AccessKind::Write);
+
+        assert_eq!(observer.first().get(a).unwrap().reads(), 1);
+        assert_eq!(observer.first().get(b).unwrap().writes(), 1);
+
+        let pair = BlockPair::new(a, b).unwrap();
+
+        assert_eq!(observer.second().get(pair).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn combined_observer_removes_both_histories() {
+        let mut access_entries = [AccessEntry::new(); 4];
+        let mut coaccess_entries = [LocalityEntry::new(); 4];
+
+        let mut observer = CombinedObserver::new(
+            AccessTracker::new(&mut access_entries),
+            LocalityTracker::new(&mut coaccess_entries),
+        );
+
+        observer.record(BlockKey::new(3, 0), AccessKind::Read);
+        observer.record(BlockKey::new(3, 1), AccessKind::Write);
+
+        observer.remove_inode(3);
+
+        assert!(observer.first().is_empty());
+        assert!(observer.second().is_empty());
+    }
+
+    #[test]
+    fn combining_disabled_observers_is_zero_sized() {
+        assert_eq!(size_of::<CombinedObserver<NoTracking, NoTracking>>(), 0);
     }
 }
