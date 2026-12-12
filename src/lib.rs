@@ -22,6 +22,7 @@ pub mod entropy;
 pub mod error;
 pub mod filesystem;
 pub mod inode;
+pub mod journal;
 pub mod locality;
 pub mod mapping;
 pub mod memory;
