@@ -2,6 +2,7 @@
 
 mod error;
 mod format;
+mod transaction;
 mod view;
 
 pub use error::JournaledError;
