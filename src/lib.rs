@@ -31,6 +31,7 @@ pub mod optimization;
 pub mod packed;
 pub mod superblock;
 pub mod tracking;
+pub mod transaction;
 
 #[cfg(feature = "std")]
 pub mod file;
