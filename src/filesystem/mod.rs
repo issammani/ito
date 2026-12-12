@@ -19,10 +19,12 @@ mod physical;
 mod relocation;
 mod rename;
 mod resize;
+mod statistics;
 mod storage;
 
 pub use journaled::{JournaledError, JournaledFilesystem};
 pub use relocation::RelocationTarget;
+pub use statistics::FilesystemStatistics;
 
 /// An Ito filesystem backed by a block device.
 ///
