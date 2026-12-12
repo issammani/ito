@@ -1,0 +1,58 @@
+//! High-level filesystem operations.
+
+use crate::allocator::Allocator;
+use crate::block::BlockDevice;
+use crate::inode::{Inode, InodeId};
+use crate::superblock::Superblock;
+
+pub use crate::error::FilesystemError;
+
+mod lifecycle;
+
+/// An Ito filesystem backed by a block device.
+pub struct Filesystem<D: BlockDevice> {
+    device: D,
+    superblock: Superblock,
+    allocator: Allocator,
+    root: InodeId,
+}
+
+impl<D: BlockDevice> Filesystem<D> {
+    /// Returns the root directory inode.
+    pub fn root(&self) -> InodeId {
+        self.root
+    }
+
+    /// Returns the total number of physical blocks.
+    pub fn block_count(&self) -> u64 {
+        self.superblock.block_count()
+    }
+
+    /// Reads an allocated inode.
+    pub fn inode(&mut self, id: InodeId) -> Result<Inode, FilesystemError<D::Error>> {
+        if id < self.allocator.data_start() || id >= self.block_count() {
+            return Err(FilesystemError::NotFound);
+        }
+
+        if !self.allocator.is_allocated(&mut self.device, id)? {
+            return Err(FilesystemError::NotFound);
+        }
+
+        Ok(Inode::read(&mut self.device, id)?)
+    }
+
+    /// Persists pending filesystem writes.
+    pub fn flush(&mut self) -> Result<(), FilesystemError<D::Error>> {
+        self.device.flush().map_err(FilesystemError::Device)
+    }
+
+    /// Consumes the filesystem and returns its underlying device.
+    ///
+    /// Does not implicitly flush pending writes.
+    pub fn into_device(self) -> D {
+        self.device
+    }
+}
+
+#[cfg(test)]
+mod tests;
