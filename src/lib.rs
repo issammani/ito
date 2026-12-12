@@ -24,6 +24,7 @@ pub mod mapping;
 pub mod memory;
 pub mod packed;
 pub mod superblock;
+pub mod tracking;
 
 #[cfg(feature = "std")]
 pub mod file;
