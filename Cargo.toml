@@ -11,3 +11,8 @@ default = []
 std = []
 
 [dependencies]
+
+[[bench]]
+name = "storage"
+harness = false
+required-features = ["std"]

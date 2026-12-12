@@ -1,0 +1,24 @@
+Date: 2026-12-12T15:17:43+01:00
+Commit: b6d8735
+CPU: Apple M4 Pro
+Rust: rustc 1.89.0 (29483883e 2025-08-04)
+OS: 26.6.2
+
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/storage.rs (target/release/deps/storage-0c7a3172f35c7d42)
+Ito: Storage efficiency
+Block size: 4096 bytes
+Logical blocks: 256
+Device blocks: 512
+Logical size: 1.00 MiB
+Iterations: 10
+Device: in-memory
+Statistic: median
+
+Workload          Raw      RLE Physical    Savings  Write MiB/s   Read MiB/s
+----------------------------------------------------------------------------------------
+zero                0        0        0    100.00%      1374.38     36668.99
+repeated            0      256        5     98.05%       296.13      5384.80
+runs                0      256       18     92.97%       183.54      2796.87
+mixed              64      128       70     72.66%       600.56      5710.89
+random            256        0      256      0.00%      1411.47      9396.99
