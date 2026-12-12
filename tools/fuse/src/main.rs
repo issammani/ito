@@ -47,9 +47,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         adapter,
         mountpoint,
         &[
-            MountOption::RO,
+            MountOption::RW,
             MountOption::FSName("ito".into()),
             MountOption::DefaultPermissions,
+            MountOption::NoSuid,
+            MountOption::NoDev,
         ],
     )?;
 

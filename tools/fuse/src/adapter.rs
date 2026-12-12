@@ -1,16 +1,18 @@
 //! Translation between FUSE requests and Ito operations.
 
-use std::collections::HashSet;
+mod mutation;
+
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::time::{Duration, UNIX_EPOCH};
 
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    ReplyStatfs, Request,
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
 
 use ito::block::{BLOCK_SIZE, BlockDevice};
-use ito::error::FilesystemError;
+use ito::error::{AllocatorError, FilesystemError};
 use ito::filesystem::JournaledFilesystem;
 use ito::inode::{InodeId, InodeKind};
 use ito::transaction::TransactionError;
@@ -20,11 +22,17 @@ const TTL: Duration = Duration::ZERO;
 
 pub struct Adapter<'a, D: BlockDevice> {
     filesystem: JournaledFilesystem<'a, D>,
+    references: HashMap<InodeId, u64>,
+    handles: HashMap<InodeId, u64>,
 }
 
 impl<'a, D: BlockDevice> Adapter<'a, D> {
     pub fn new(filesystem: JournaledFilesystem<'a, D>) -> Self {
-        Self { filesystem }
+        Self {
+            filesystem,
+            references: HashMap::new(),
+            handles: HashMap::new(),
+        }
     }
 
     fn to_ito(&self, inode: u64) -> InodeId {
@@ -57,8 +65,8 @@ impl<'a, D: BlockDevice> Adapter<'a, D> {
             crtime: UNIX_EPOCH,
             kind,
             perm: match kind {
-                FileType::Directory => 0o555,
-                _ => 0o444,
+                FileType::Directory => 0o755,
+                _ => 0o644,
             },
             nlink: match kind {
                 FileType::Directory => 2,
@@ -112,6 +120,29 @@ impl<'a, D: BlockDevice> Adapter<'a, D> {
 
         Err(libc::ENOENT)
     }
+
+    fn remember(&mut self, id: InodeId) {
+        increment(&mut self.references, id);
+    }
+
+    fn is_busy(&self, id: InodeId) -> bool {
+        self.references.contains_key(&id) || self.handles.contains_key(&id)
+    }
+}
+
+fn increment(counts: &mut HashMap<InodeId, u64>, id: InodeId) {
+    let count = counts.entry(id).or_default();
+    *count = count.saturating_add(1);
+}
+
+fn decrement(counts: &mut HashMap<InodeId, u64>, id: InodeId, amount: u64) {
+    if let Some(count) = counts.get_mut(&id) {
+        *count = count.saturating_sub(amount);
+
+        if *count == 0 {
+            counts.remove(&id);
+        }
+    }
 }
 
 fn file_type(kind: InodeKind) -> FileType {
@@ -131,6 +162,9 @@ fn errno<E>(error: FilesystemError<TransactionError<E>>) -> i32 {
         FilesystemError::FileTooLarge => libc::EFBIG,
         FilesystemError::DirectoryNotEmpty => libc::ENOTEMPTY,
         FilesystemError::RemoveRoot => libc::EBUSY,
+        FilesystemError::InvalidDirectory => libc::EINVAL,
+        FilesystemError::Allocator(AllocatorError::OutOfSpace) => libc::ENOSPC,
+        FilesystemError::Device(TransactionError::CapacityExceeded) => libc::E2BIG,
         _ => libc::EIO,
     }
 }
@@ -163,9 +197,17 @@ impl<D: BlockDevice> Filesystem for Adapter<'_, D> {
         };
 
         match self.attributes(id, request) {
-            Ok(attributes) => reply.entry(&TTL, &attributes, 0),
+            Ok(attributes) => {
+                self.remember(id);
+                reply.entry(&TTL, &attributes, 0);
+            }
             Err(error) => reply.error(error),
         }
+    }
+
+    fn forget(&mut self, _request: &Request<'_>, inode: u64, nlookup: u64) {
+        let id = self.to_ito(inode);
+        decrement(&mut self.references, id, nlookup);
     }
 
     fn getattr(
@@ -183,21 +225,83 @@ impl<D: BlockDevice> Filesystem for Adapter<'_, D> {
         }
     }
 
-    fn open(&mut self, _request: &Request<'_>, inode: u64, flags: i32, reply: ReplyOpen) {
-        if flags & libc::O_ACCMODE != libc::O_RDONLY {
-            reply.error(libc::EROFS);
+    fn setattr(
+        &mut self,
+        request: &Request<'_>,
+        inode: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
+        _ctime: Option<std::time::SystemTime>,
+        _handle: Option<u64>,
+        _crtime: Option<std::time::SystemTime>,
+        _chgtime: Option<std::time::SystemTime>,
+        _bkuptime: Option<std::time::SystemTime>,
+        flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        if mode.is_some() || uid.is_some() || gid.is_some() || flags.is_some() {
+            reply.error(libc::EOPNOTSUPP);
             return;
         }
 
         let id = self.to_ito(inode);
 
-        match self.filesystem.inode(id) {
-            Ok(inode) if inode.kind() == InodeKind::File => {
-                reply.opened(0, 0);
-            }
-            Ok(_) => reply.error(libc::EISDIR),
-            Err(error) => reply.error(errno(error)),
+        if let Some(size) = size
+            && let Err(error) = self.resize_file(id, size)
+        {
+            reply.error(error);
+            return;
         }
+
+        match self.attributes(id, request) {
+            Ok(attributes) => reply.attr(&TTL, &attributes),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn open(&mut self, _request: &Request<'_>, inode: u64, flags: i32, reply: ReplyOpen) {
+        let id = self.to_ito(inode);
+
+        match self.filesystem.inode(id) {
+            Ok(inode) if inode.kind() == InodeKind::File => {}
+            Ok(_) => {
+                reply.error(libc::EISDIR);
+                return;
+            }
+            Err(error) => {
+                reply.error(errno(error));
+                return;
+            }
+        }
+
+        if flags & libc::O_TRUNC != 0
+            && let Err(error) = self.resize_file(id, 0)
+        {
+            reply.error(error);
+            return;
+        }
+
+        increment(&mut self.handles, id);
+        reply.opened(id, 0);
+    }
+
+    fn release(
+        &mut self,
+        _request: &Request<'_>,
+        inode: u64,
+        _handle: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let id = self.to_ito(inode);
+        decrement(&mut self.handles, id, 1);
+        reply.ok();
     }
 
     fn read(
@@ -223,6 +327,152 @@ impl<D: BlockDevice> Filesystem for Adapter<'_, D> {
             Ok(count) => reply.data(&output[..count]),
             Err(error) => reply.error(errno(error)),
         }
+    }
+
+    fn write(
+        &mut self,
+        _request: &Request<'_>,
+        inode: u64,
+        _handle: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        let Ok(offset) = u64::try_from(offset) else {
+            reply.error(libc::EINVAL);
+            return;
+        };
+
+        let id = self.to_ito(inode);
+
+        match self.write_file(id, offset, data, flags) {
+            Ok(count) => reply.written(count as u32),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn create(
+        &mut self,
+        request: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let parent = self.to_ito(parent);
+
+        let id = match self.create_node(parent, name, InodeKind::File) {
+            Ok(id) => id,
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+
+        match self.attributes(id, request) {
+            Ok(attributes) => {
+                self.remember(id);
+                increment(&mut self.handles, id);
+                reply.created(&TTL, &attributes, 0, id, 0);
+            }
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn mkdir(
+        &mut self,
+        request: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let parent = self.to_ito(parent);
+
+        let id = match self.create_node(parent, name, InodeKind::Directory) {
+            Ok(id) => id,
+            Err(error) => {
+                reply.error(error);
+                return;
+            }
+        };
+
+        match self.attributes(id, request) {
+            Ok(attributes) => {
+                self.remember(id);
+                reply.entry(&TTL, &attributes, 0);
+            }
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn unlink(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let parent = self.to_ito(parent);
+
+        match self.remove_node(parent, name, InodeKind::File) {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn rmdir(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let parent = self.to_ito(parent);
+
+        match self.remove_node(parent, name, InodeKind::Directory) {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn rename(
+        &mut self,
+        _request: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let parent = self.to_ito(parent);
+        let destination = self.to_ito(new_parent);
+
+        match self.rename_node(parent, name, destination, new_name, flags) {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn opendir(&mut self, _request: &Request<'_>, inode: u64, _flags: i32, reply: ReplyOpen) {
+        let id = self.to_ito(inode);
+
+        match self.filesystem.inode(id) {
+            Ok(inode) if inode.kind() == InodeKind::Directory => {
+                increment(&mut self.handles, id);
+                reply.opened(id, 0);
+            }
+            Ok(_) => reply.error(libc::ENOTDIR),
+            Err(error) => reply.error(errno(error)),
+        }
+    }
+
+    fn releasedir(
+        &mut self,
+        _request: &Request<'_>,
+        inode: u64,
+        _handle: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        let id = self.to_ito(inode);
+        decrement(&mut self.handles, id, 1);
+        reply.ok();
     }
 
     fn readdir(
@@ -302,6 +552,48 @@ impl<D: BlockDevice> Filesystem for Adapter<'_, D> {
         reply.ok();
     }
 
+    fn flush(
+        &mut self,
+        _request: &Request<'_>,
+        _inode: u64,
+        _handle: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        match self.filesystem.flush() {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(error)),
+        }
+    }
+
+    fn fsync(
+        &mut self,
+        _request: &Request<'_>,
+        _inode: u64,
+        _handle: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.filesystem.flush() {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(error)),
+        }
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _request: &Request<'_>,
+        _inode: u64,
+        _handle: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.filesystem.flush() {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(error)),
+        }
+    }
+
     fn statfs(&mut self, _request: &Request<'_>, _inode: u64, reply: ReplyStatfs) {
         match self.filesystem.statistics() {
             Ok(statistics) => reply.statfs(
@@ -355,12 +647,19 @@ mod tests {
         type Error = FilesystemError<TransactionError<()>>;
 
         assert_eq!(errno(Error::NotFound), libc::ENOENT);
-
         assert_eq!(errno(Error::NotADirectory), libc::ENOTDIR);
-
         assert_eq!(errno(Error::NotAFile), libc::EISDIR);
-
         assert_eq!(errno(Error::FileTooLarge), libc::EFBIG);
+
+        assert_eq!(
+            errno(Error::Allocator(AllocatorError::OutOfSpace)),
+            libc::ENOSPC
+        );
+
+        assert_eq!(
+            errno(Error::Device(TransactionError::CapacityExceeded)),
+            libc::E2BIG
+        );
     }
 
     #[test]
@@ -389,5 +688,36 @@ mod tests {
         assert_eq!(adapter.parent_of(root), Ok(root));
         assert_eq!(adapter.parent_of(parent), Ok(root));
         assert_eq!(adapter.parent_of(child), Ok(parent));
+    }
+
+    #[test]
+    fn reference_counts_are_removed_at_zero() {
+        let mut counts = HashMap::new();
+
+        increment(&mut counts, 5);
+        increment(&mut counts, 5);
+
+        assert_eq!(counts.get(&5), Some(&2));
+
+        decrement(&mut counts, 5, 1);
+
+        assert_eq!(counts.get(&5), Some(&1));
+
+        decrement(&mut counts, 5, 1);
+
+        assert!(!counts.contains_key(&5));
+    }
+
+    #[test]
+    fn forgetting_multiple_references() {
+        let mut counts = HashMap::new();
+
+        increment(&mut counts, 5);
+        increment(&mut counts, 5);
+        increment(&mut counts, 5);
+
+        decrement(&mut counts, 5, 3);
+
+        assert!(counts.is_empty());
     }
 }
