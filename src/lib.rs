@@ -26,6 +26,7 @@ pub mod locality;
 pub mod mapping;
 pub mod memory;
 pub mod observer;
+pub mod optimization;
 pub mod packed;
 pub mod superblock;
 pub mod tracking;
