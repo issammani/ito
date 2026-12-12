@@ -174,17 +174,66 @@ fn bitmap_representation() {
 
     allocator.allocate(&mut device).unwrap();
 
-    assert_eq!(blocks[1][0], 0b0000_0111);
-    assert!(blocks[1][1..].iter().all(|&byte| byte == u8::MAX));
+    assert_eq!(blocks[1][0], 0b0001_1111);
+    assert_eq!(blocks[1][1], 0);
+    assert!(blocks[1][2..].iter().all(|&byte| byte == u8::MAX));
 }
 
 #[test]
 fn bitmap_positions() {
     assert_eq!(Allocator::position(0), (1, 0));
+
     assert_eq!(
-        Allocator::position(BITS_PER_BLOCK - 1),
-        (1, BITS_PER_BLOCK - 1)
+        Allocator::position(ENTRIES_PER_BLOCK - 1),
+        (1, ENTRIES_PER_BLOCK - 1)
     );
-    assert_eq!(Allocator::position(BITS_PER_BLOCK), (2, 0));
-    assert_eq!(Allocator::position(BITS_PER_BLOCK + 1), (2, 1));
+
+    assert_eq!(Allocator::position(ENTRIES_PER_BLOCK), (2, 0));
+
+    assert_eq!(Allocator::position(ENTRIES_PER_BLOCK + 1), (2, 1));
+}
+
+#[test]
+fn persists_block_kinds() {
+    let mut blocks = [[0; BLOCK_SIZE]; 8];
+    let mut device = MemoryDevice::new(&mut blocks);
+    let allocator = Allocator::format(&mut device).unwrap();
+
+    let inode = allocator
+        .allocate_kind(&mut device, BlockKind::Inode)
+        .unwrap();
+
+    let raw = allocator.allocate(&mut device).unwrap();
+
+    let packed = allocator
+        .allocate_kind(&mut device, BlockKind::Packed)
+        .unwrap();
+
+    let allocator = Allocator::open(&device).unwrap();
+
+    assert_eq!(
+        allocator.kind(&mut device, inode).unwrap(),
+        Some(BlockKind::Inode)
+    );
+
+    assert_eq!(
+        allocator.kind(&mut device, raw).unwrap(),
+        Some(BlockKind::Raw)
+    );
+
+    assert_eq!(
+        allocator.kind(&mut device, packed).unwrap(),
+        Some(BlockKind::Packed)
+    );
+
+    allocator.free(&mut device, packed).unwrap();
+
+    assert_eq!(allocator.kind(&mut device, packed).unwrap(), None);
+
+    assert_eq!(allocator.allocate(&mut device).unwrap(), packed);
+
+    assert_eq!(
+        allocator.kind(&mut device, packed).unwrap(),
+        Some(BlockKind::Raw)
+    );
 }

@@ -143,8 +143,27 @@ fn on_disk_representation() {
     let block = superblock.encode();
 
     assert_eq!(&block[0..8], b"ITOFS\0\0\0");
-    assert_eq!(&block[8..12], &1u32.to_le_bytes());
+    assert_eq!(&block[8..12], &2u32.to_le_bytes());
     assert_eq!(&block[12..16], &4096u32.to_le_bytes());
     assert_eq!(&block[16..24], &4u64.to_le_bytes());
     assert!(block[24..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn rejects_version_one() {
+    let mut blocks = [[0; BLOCK_SIZE]; 4];
+
+    {
+        let mut device = MemoryDevice::new(&mut blocks);
+        Superblock::format(&mut device).unwrap();
+    }
+
+    blocks[0][8..12].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut device = MemoryDevice::new(&mut blocks);
+
+    assert_eq!(
+        Superblock::open(&mut device),
+        Err(SuperblockError::UnsupportedVersion)
+    );
 }

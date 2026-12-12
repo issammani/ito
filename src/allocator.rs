@@ -4,13 +4,25 @@ pub use crate::error::AllocatorError;
 
 use crate::block::{BLOCK_SIZE, Block, BlockDevice, BlockId};
 
-/// Number of physical blocks tracked by one bitmap block.
-const BITS_PER_BLOCK: u64 = BLOCK_SIZE as u64 * 8;
+/// Number of physical blocks tracked by one allocation table block.
+const ENTRIES_PER_BLOCK: u64 = BLOCK_SIZE as u64 * 4;
 
 /// Location of the first bitmap block.
 const BITMAP_START: BlockId = 1;
 
-/// Persistent bitmap-based block allocator.
+/// Persistent type of an allocated physical block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlockKind {
+    /// Dedicated uncompressed data.
+    Raw = 1,
+    /// Filesystem object metadata.
+    Inode = 2,
+    /// Shared compressed payload storage.
+    Packed = 3,
+}
+
+/// Persistent two-bit physical block allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Allocator {
     block_count: u64,
@@ -18,18 +30,19 @@ pub struct Allocator {
 }
 
 impl Allocator {
+    /// Initializes the allocation table.
     pub fn format<D: BlockDevice>(device: &mut D) -> Result<Self, AllocatorError<D::Error>> {
         let allocator = Self::open(device)?;
 
         for id in BITMAP_START..allocator.data_start {
             let mut bitmap = [0; BLOCK_SIZE];
-            let base = (id - BITMAP_START) * BITS_PER_BLOCK;
+            let base = (id - BITMAP_START) * ENTRIES_PER_BLOCK;
 
-            for bit in 0..BITS_PER_BLOCK {
-                let block_id = base + bit;
+            for entry in 0..ENTRIES_PER_BLOCK {
+                let block_id = base + entry;
 
                 if block_id < allocator.data_start || block_id >= allocator.block_count {
-                    Self::set_bit(&mut bitmap, bit, true);
+                    Self::set_entry(&mut bitmap, entry, BlockKind::Packed as u8);
                 }
             }
 
@@ -48,7 +61,7 @@ impl Allocator {
     /// Assumes the device has already been formatted.
     pub fn open<D: BlockDevice>(device: &D) -> Result<Self, AllocatorError<D::Error>> {
         let block_count = device.block_count();
-        let bitmap_count = block_count.div_ceil(BITS_PER_BLOCK);
+        let bitmap_count = block_count.div_ceil(ENTRIES_PER_BLOCK);
         let data_start = BITMAP_START + bitmap_count;
 
         if data_start >= block_count {
@@ -66,10 +79,19 @@ impl Allocator {
         self.data_start
     }
 
-    /// Allocates the first available data block.
+    /// Allocates the first available raw data block.
     pub fn allocate<D: BlockDevice>(
         &self,
         device: &mut D,
+    ) -> Result<BlockId, AllocatorError<D::Error>> {
+        self.allocate_kind(device, BlockKind::Raw)
+    }
+
+    /// Allocates a physical block of the requested type.
+    pub fn allocate_kind<D: BlockDevice>(
+        &self,
+        device: &mut D,
+        kind: BlockKind,
     ) -> Result<BlockId, AllocatorError<D::Error>> {
         let mut bitmap = [0; BLOCK_SIZE];
 
@@ -78,21 +100,20 @@ impl Allocator {
                 .read_block(id, &mut bitmap)
                 .map_err(AllocatorError::Device)?;
 
-            let base = (id - BITMAP_START) * BITS_PER_BLOCK;
+            let base = (id - BITMAP_START) * ENTRIES_PER_BLOCK;
 
-            for (index, byte) in bitmap.iter_mut().enumerate() {
-                if *byte == u8::MAX {
-                    continue;
-                }
-
-                let bit = byte.trailing_ones();
-                let block_id = base + index as u64 * 8 + u64::from(bit);
+            for entry in 0..ENTRIES_PER_BLOCK {
+                let block_id = base + entry;
 
                 if block_id < self.data_start || block_id >= self.block_count {
                     continue;
                 }
 
-                *byte |= 1 << bit;
+                if Self::get_entry(&bitmap, entry) != 0 {
+                    continue;
+                }
+
+                Self::set_entry(&mut bitmap, entry, kind as u8);
 
                 device
                     .write_block(id, &bitmap)
@@ -113,18 +134,18 @@ impl Allocator {
     ) -> Result<(), AllocatorError<D::Error>> {
         self.validate::<D::Error>(id)?;
 
-        let (bitmap_id, bit) = Self::position(id);
+        let (bitmap_id, entry) = Self::position(id);
         let mut bitmap = [0; BLOCK_SIZE];
 
         device
             .read_block(bitmap_id, &mut bitmap)
             .map_err(AllocatorError::Device)?;
 
-        if !Self::get_bit(&bitmap, bit) {
+        if Self::get_entry(&bitmap, entry) == 0 {
             return Err(AllocatorError::AlreadyFree);
         }
 
-        Self::set_bit(&mut bitmap, bit, false);
+        Self::set_entry(&mut bitmap, entry, 0);
 
         device
             .write_block(bitmap_id, &bitmap)
@@ -137,16 +158,30 @@ impl Allocator {
         device: &mut D,
         id: BlockId,
     ) -> Result<bool, AllocatorError<D::Error>> {
+        Ok(self.kind(device, id)?.is_some())
+    }
+
+    /// Returns the persistent type of a physical block, or None if free.
+    pub fn kind<D: BlockDevice>(
+        &self,
+        device: &mut D,
+        id: BlockId,
+    ) -> Result<Option<BlockKind>, AllocatorError<D::Error>> {
         self.validate::<D::Error>(id)?;
 
-        let (bitmap_id, bit) = Self::position(id);
+        let (bitmap_id, entry) = Self::position(id);
         let mut bitmap = [0; BLOCK_SIZE];
 
         device
             .read_block(bitmap_id, &mut bitmap)
             .map_err(AllocatorError::Device)?;
 
-        Ok(Self::get_bit(&bitmap, bit))
+        Ok(match Self::get_entry(&bitmap, entry) {
+            1 => Some(BlockKind::Raw),
+            2 => Some(BlockKind::Inode),
+            3 => Some(BlockKind::Packed),
+            _ => None,
+        })
     }
 
     /// Validates a data block address.
@@ -162,29 +197,28 @@ impl Allocator {
         Ok(())
     }
 
-    /// Returns the bitmap block and bit corresponding to a block.
+    /// Returns the bitmap block and entry corresponding to a block.
     fn position(id: BlockId) -> (BlockId, u64) {
-        (BITMAP_START + id / BITS_PER_BLOCK, id % BITS_PER_BLOCK)
+        (
+            BITMAP_START + id / ENTRIES_PER_BLOCK,
+            id % ENTRIES_PER_BLOCK,
+        )
     }
 
-    /// Reads an allocation bit.
-    fn get_bit(bitmap: &Block, bit: u64) -> bool {
-        let index = (bit / 8) as usize;
-        let mask = 1 << (bit % 8);
+    /// Reads a two-bit allocation entry.
+    fn get_entry(bitmap: &Block, entry: u64) -> u8 {
+        let index = (entry / 4) as usize;
+        let shift = (entry % 4) * 2;
 
-        bitmap[index] & mask != 0
+        (bitmap[index] >> shift) & 3
     }
 
-    /// Updates an allocation bit.
-    fn set_bit(bitmap: &mut Block, bit: u64, allocated: bool) {
-        let index = (bit / 8) as usize;
-        let mask = 1 << (bit % 8);
+    /// Updates a two-bit allocation entry.
+    fn set_entry(bitmap: &mut Block, entry: u64, value: u8) {
+        let index = (entry / 4) as usize;
+        let shift = (entry % 4) * 2;
 
-        if allocated {
-            bitmap[index] |= mask;
-        } else {
-            bitmap[index] &= !mask;
-        }
+        bitmap[index] = (bitmap[index] & !(3 << shift)) | (value << shift);
     }
 }
 

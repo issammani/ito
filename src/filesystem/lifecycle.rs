@@ -1,6 +1,6 @@
 //! Filesystem and inode lifecycle operations.
 
-use crate::allocator::Allocator;
+use crate::allocator::{Allocator, BlockKind};
 use crate::block::{BLOCK_SIZE, BlockDevice};
 use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind, MAX_BLOCKS};
@@ -17,7 +17,7 @@ impl<D: BlockDevice> Filesystem<D> {
         Allocator::open(&device)?;
 
         let allocator = Allocator::format(&mut device)?;
-        let root = allocator.allocate(&mut device)?;
+        let root = allocator.allocate_kind(&mut device, BlockKind::Inode)?;
 
         Inode::new(InodeKind::Directory).write(&mut device, root)?;
 
@@ -59,7 +59,9 @@ impl<D: BlockDevice> Filesystem<D> {
 
     /// Creates an empty, unlinked filesystem object.
     pub fn create(&mut self, kind: InodeKind) -> Result<InodeId, FilesystemError<D::Error>> {
-        let id = self.allocator.allocate(&mut self.device)?;
+        let id = self
+            .allocator
+            .allocate_kind(&mut self.device, BlockKind::Inode)?;
 
         if let Err(error) = Inode::new(kind).write(&mut self.device, id) {
             self.allocator.free(&mut self.device, id)?;
@@ -119,7 +121,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 return Err(FilesystemError::InvalidReference);
             }
 
-            if !self.allocator.is_allocated(&mut self.device, block)? {
+            if self.allocator.kind(&mut self.device, block)? != Some(BlockKind::Raw) {
                 return Err(FilesystemError::InvalidReference);
             }
 
@@ -175,5 +177,45 @@ mod tests {
             Filesystem::open(fs.into_device()),
             Err(FilesystemError::InvalidReference)
         ));
+    }
+
+    #[test]
+    fn rejects_non_inode_blocks_as_inodes() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        for kind in [BlockKind::Raw, BlockKind::Packed] {
+            let id = fs.allocator.allocate_kind(&mut fs.device, kind).unwrap();
+
+            Inode::new(InodeKind::File)
+                .write(&mut fs.device, id)
+                .unwrap();
+
+            assert_eq!(fs.inode(id), Err(FilesystemError::NotFound));
+        }
+    }
+
+    #[test]
+    fn rejects_non_raw_data_references() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        for kind in [BlockKind::Inode, BlockKind::Packed] {
+            let physical = fs.allocator.allocate_kind(&mut fs.device, kind).unwrap();
+
+            let mut inode = fs.inode(id).unwrap();
+
+            inode.set_block(0, Some(physical)).unwrap();
+            inode.set_size(1).unwrap();
+            inode.write(&mut fs.device, id).unwrap();
+
+            assert_eq!(fs.remove(id), Err(FilesystemError::InvalidReference));
+
+            assert_eq!(
+                fs.allocator.kind(&mut fs.device, physical).unwrap(),
+                Some(kind)
+            );
+        }
     }
 }

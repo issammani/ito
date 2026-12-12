@@ -1,6 +1,6 @@
 //! High-level filesystem operations.
 
-use crate::allocator::Allocator;
+use crate::allocator::{Allocator, BlockKind};
 use crate::block::BlockDevice;
 use crate::inode::{Inode, InodeId};
 use crate::superblock::Superblock;
@@ -38,7 +38,7 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(FilesystemError::NotFound);
         }
 
-        if !self.allocator.is_allocated(&mut self.device, id)? {
+        if self.allocator.kind(&mut self.device, id)? != Some(BlockKind::Inode) {
             return Err(FilesystemError::NotFound);
         }
 
