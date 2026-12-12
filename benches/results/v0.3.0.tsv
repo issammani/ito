@@ -1,0 +1,26 @@
+ito-benchmark-v1
+meta	commit	ad2095f10bf5c109ff7a851b123ece2669787153
+meta	cpu	Apple M4 Pro
+meta	date	2026-12-12T21:06:43Z
+meta	dirty	true
+meta	os	Darwin 25.6.0 arm64
+meta	runs	10
+meta	rust	rustc 1.89.0 (29483883e 2025-08-04)
+meta	warmups	2
+metric	optimization/adaptive/read/mib_per_second	10	52.83	51.07	54.12	52.778999999999996	0.8910100386016351
+metric	optimization/adaptive/storage/kib	10	12	12	12	12	0
+metric	optimization/optimized/duration/ms	10	2.755	2.7	2.84	2.7469999999999994	0.04083843505544464
+metric	optimization/optimized/read/mib_per_second	10	58.835	57.91	59.83	58.96	0.5389908265556215
+metric	optimization/optimized/storage/kib	10	140	140	140	140	0
+metric	optimization/raw/read/mib_per_second	10	103.945	103.15	104.64	103.971	0.4369706321176872
+metric	optimization/raw/storage/kib	10	512	512	512	512	0
+metric	storage/mixed/read/mib_per_second	10	3725.125	3419.29	3765.3	3682.6050000000005	106.58527074079652
+metric	storage/mixed/write/mib_per_second	10	390.96000000000004	364.14	400.33	389.058	10.629280105235516
+metric	storage/random/read/mib_per_second	10	6223.27	6030.16	6304.18	6203.301	89.79761979646862
+metric	storage/random/write/mib_per_second	10	906.71	881.16	919.93	904.682	12.03108363088435
+metric	storage/repeated/read/mib_per_second	10	3568.14	3434.46	3646.31	3550.071	75.4803392281725
+metric	storage/repeated/write/mib_per_second	10	193.485	191.07	200.55	194.458	2.959349778432945
+metric	storage/runs/read/mib_per_second	10	1856.585	1806.48	1878.89	1847.2969999999998	28.44098140594543
+metric	storage/runs/write/mib_per_second	10	121.41499999999999	110.44	123.04	120.446	3.6799915458840093
+metric	storage/zero/read/mib_per_second	10	23803.75	14068.06	24477.41	22899.234	3127.713981865989
+metric	storage/zero/write/mib_per_second	10	909.255	902.15	915.93	909.18	5.338341398682628

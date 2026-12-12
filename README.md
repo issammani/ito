@@ -99,7 +99,7 @@ Logical blocks are classified according to their observed access patterns.
 
 Classification thresholds are configurable.
 
-Recency is measured using a logical access clock rather than wall-clock time.
+Recency is measured using a logical access clock instead of wall-clock time.
 
 ### Cost model
 
@@ -225,25 +225,27 @@ cargo run --features std --example persistent -- ito.img
 
 ## Benchmarks
 
+All measurements below use an in-memory block device on an Apple M4 Pro.
+
+The v0.3.0 baseline was collected using Rust 1.89.0 on Darwin 25.6.0, with ten independent benchmark runs and two warm-up runs. Each independent run reports the median of ten internal iterations.
+
 ### Storage efficiency
 
-Storage efficiency and throughput measured using an in-memory block device on an Apple M4 Pro.
-
-Each workload contains 256 logical blocks, equivalent to 1 MiB of data. Throughput is the median of 10 iterations.
+Each workload contains 256 logical blocks, equivalent to 1 MiB of data.
 
 | Workload | Physical size | Savings | Write MiB/s | Read MiB/s |
 |---|---:|---:|---:|---:|
-| Zero | 0 KiB | 100.00% | 1374.38 | 36668.99 |
-| Repeated | 20 KiB | 98.05% | 296.13 | 5384.80 |
-| Runs | 72 KiB | 92.97% | 183.54 | 2796.87 |
-| Mixed | 280 KiB | 72.66% | 600.56 | 5710.89 |
-| Random | 1024 KiB | 0.00% | 1411.47 | 9396.99 |
+| Zero | 0 KiB | 100.00% | 909.25 | 23803.75 |
+| Repeated | 20 KiB | 98.05% | 193.49 | 3568.14 |
+| Runs | 72 KiB | 92.97% | 121.41 | 1856.59 |
+| Mixed | 280 KiB | 72.66% | 390.96 | 3725.12 |
+| Random | 1024 KiB | 0.00% | 906.71 | 6223.27 |
 
 The mixed workload consists of equal proportions of zero-filled, repeated-byte, long-run and pseudorandom blocks.
 
 Storage figures include packed page overhead but exclude inode and filesystem metadata. Throughput measures logical data processed in memory, not disk performance.
 
-These are synthetic workloads intended to establish a reproducible baseline, not a comparison with existing filesystems.
+The zero-read workload exhibited higher measurement variance than the other workloads and should be interpreted with additional caution.
 
 Run the storage benchmarks:
 
@@ -265,19 +267,25 @@ The workload contains 128 logical blocks, equivalent to 512 KiB of data. Every f
 
 Each configuration receives the same training accesses before subsequent hot-block reads are measured.
 
-The benchmark reports:
+| Metric | Raw | Adaptive | Optimized |
+|---|---:|---:|---:|
+| Raw logical blocks | 128 | 0 | 32 |
+| Compressed logical blocks | 0 | 128 | 96 |
+| Physical data size | 512 KiB | 12 KiB | 140 KiB |
+| Storage savings | 0.00% | 97.66% | 72.66% |
+| Read throughput (MiB/s) | 103.94 | 52.83 | 58.84 |
+| Optimization duration | — | — | 2.75 ms |
+| Relocated blocks | — | — | 32 |
 
-- Raw and compressed logical block counts.
-- Physical data storage consumption.
-- Storage savings.
-- Hot-block read throughput.
-- Optimization duration.
-- Number of relocated blocks.
-- Estimated break-even point.
+Access-driven optimization improves hot-block read throughput by approximately 11.4% compared with adaptive storage while retaining 72.66% storage savings compared with raw storage.
 
-The break-even point estimates how many subsequent hot-block reads are required to recover the time spent optimizing the file.
+Using the median throughput and optimization duration, the estimated break-even point is approximately 365 subsequent hot-block reads.
 
-Measurements use an in-memory block device. They do not account for physical storage latency, operating system caching, device wear or durable metadata synchronization.
+The optimized configuration remains slower than fully raw storage. Reference validation, compression overhead and physical representation management are potential areas for further investigation.
+
+These results demonstrate the feasibility of access-driven representation optimization, not optimal performance.
+
+Measurements do not account for physical storage latency, operating system caching, device wear or durable metadata synchronization.
 
 Run the optimization benchmarks:
 
@@ -285,11 +293,75 @@ Run the optimization benchmarks:
 cargo bench --features std --bench optimization
 ```
 
-Historical benchmark results are available in `benches/results/`.
+### Benchmark reliability
+
+Ito includes a standalone, dependency-free Rust benchmark runner for collecting repeatable measurements and detecting performance regressions.
+
+The runner:
+
+- Executes benchmarks in independent processes.
+- Excludes configurable warm-up runs.
+- Reports median, minimum, maximum and standard deviation.
+- Reports the coefficient of variation.
+- Records Git commit, CPU, OS and compiler metadata.
+- Saves machine-readable TSV results.
+- Compares measurements against saved baselines.
+- Adjusts regression thresholds according to observed variance.
+
+Run all benchmarks:
+
+```sh
+./scripts/benchmark.sh --runs 10 --warmups 2
+```
+
+Save a new baseline:
+
+```sh
+./scripts/benchmark.sh \
+    --runs 10 \
+    --warmups 2 \
+    --save baseline
+```
+
+Compare against the v0.3.0 baseline:
+
+```sh
+./scripts/benchmark.sh \
+    --runs 10 \
+    --warmups 2 \
+    --baseline v0.3.0
+```
+
+Baseline comparisons require matching CPU, OS and compiler metadata.
+
+The minimum regression threshold defaults to 5% and can be configured:
+
+```sh
+./scripts/benchmark.sh \
+    --runs 10 \
+    --baseline baseline \
+    --threshold 2
+```
+
+The effective threshold is the greater of the configured minimum and three times the combined coefficient of variation of the baseline and current measurements.
+
+This is a heuristic for detecting performance changes, not a formal statistical significance test. High-variance measurements may produce overly permissive thresholds.
+
+| Exit code | Description |
+|---|---|
+| 0 | No regressions detected. |
+| 1 | Regression detected. |
+| 2 | Execution or configuration error. |
+
+The v0.3.0 baseline was verified using a second independent set of ten runs. All 17 measured metrics remained within their calculated thresholds.
+
+Historical results are available in [`benches/results/`](benches/results/).
+
+These are synthetic workloads intended to establish reproducible baselines, not a comparison with existing filesystems.
 
 ## Roadmap
 
-### Filesystem foundation
+### v0.1.0 — Filesystem foundation
 
 - [x] Block device abstraction
 - [x] In-memory and file-backed devices
@@ -299,7 +371,7 @@ Historical benchmark results are available in `benches/results/`.
 - [x] Sparse files
 - [x] Path resolution
 
-### Adaptive storage
+### v0.2.0 — Adaptive storage
 
 - [x] Block encoding abstraction
 - [x] Entropy estimation
@@ -309,7 +381,7 @@ Historical benchmark results are available in `benches/results/`.
 - [x] Packed physical storage
 - [x] Storage efficiency benchmarks
 
-### Self-organizing storage
+### v0.3.0 — Self-organizing storage
 
 - [x] Block access statistics
 - [x] Bounded access tracking
@@ -320,16 +392,25 @@ Historical benchmark results are available in `benches/results/`.
 - [x] Block representation relocation
 - [x] Adaptive optimization
 - [x] Optimization benchmarks
-- [ ] Benchmark reliability and regression detection
+- [x] Benchmark reliability and regression detection
 
-### Filesystem integration
+### v0.4.0 — Filesystem integration
 
 - [ ] Transactional metadata updates
 - [ ] Crash recovery
-- [ ] Locality-driven physical placement
+- [ ] Fault injection testing
 - [ ] FUSE adapter
 - [ ] Command-line tools
 - [ ] Comparative workload benchmarks
+
+### Future work
+
+- [ ] Locality-driven physical placement
+- [ ] Packed-page compaction
+- [ ] Persistent access history
+- [ ] Reference validation optimization
+- [ ] Cost model calibration
+- [ ] Robust benchmark variance estimation
 
 ## Development
 
@@ -341,6 +422,18 @@ Check compatibility with a bare-metal target:
 
 ```sh
 cargo check --target thumbv7em-none-eabihf
+```
+
+Check the standalone benchmark runner:
+
+```sh
+cargo fmt --manifest-path tools/benchmark/Cargo.toml -- --check
+
+cargo clippy \
+    --manifest-path tools/benchmark/Cargo.toml \
+    --all-targets -- -D warnings
+
+cargo test --manifest-path tools/benchmark/Cargo.toml
 ```
 
 ## Status
