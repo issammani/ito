@@ -15,6 +15,7 @@ pub mod allocator;
 pub mod block;
 pub mod block_ref;
 pub mod classification;
+pub mod cost;
 pub mod directory;
 pub mod encoding;
 pub mod entropy;
