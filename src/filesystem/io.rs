@@ -1,10 +1,8 @@
 //! Offset-based file input and output.
 
-use core::cmp::min;
-
-use crate::block::{BLOCK_SIZE, BlockDevice};
+use crate::block::BlockDevice;
 use crate::error::FilesystemError;
-use crate::inode::{Inode, InodeId, InodeKind, MAX_FILE_SIZE};
+use crate::inode::{Inode, InodeId, InodeKind};
 
 use super::Filesystem;
 
@@ -21,36 +19,7 @@ impl<D: BlockDevice> Filesystem<D> {
     ) -> Result<usize, FilesystemError<D::Error>> {
         let inode = self.file_inode(id)?;
 
-        if offset >= inode.size() || output.is_empty() {
-            return Ok(0);
-        }
-
-        let length = min(output.len() as u64, inode.size() - offset) as usize;
-        let mut processed = 0;
-        let mut block = [0; BLOCK_SIZE];
-
-        while processed < length {
-            let position = offset + processed as u64;
-            let index = (position / BLOCK_SIZE as u64) as usize;
-            let start = (position % BLOCK_SIZE as u64) as usize;
-            let count = min(BLOCK_SIZE - start, length - processed);
-
-            let destination = &mut output[processed..processed + count];
-
-            if let Some(physical) = inode.block(index) {
-                self.device
-                    .read_block(physical, &mut block)
-                    .map_err(FilesystemError::Device)?;
-
-                destination.copy_from_slice(&block[start..start + count]);
-            } else {
-                destination.fill(0);
-            }
-
-            processed += count;
-        }
-
-        Ok(processed)
+        self.read_data(&inode, offset, output)
     }
 
     /// Writes file contents starting at the given byte offset.
@@ -67,74 +36,7 @@ impl<D: BlockDevice> Filesystem<D> {
     ) -> Result<usize, FilesystemError<D::Error>> {
         let mut inode = self.file_inode(id)?;
 
-        if input.is_empty() {
-            return Ok(0);
-        }
-
-        offset
-            .checked_add(input.len() as u64)
-            .filter(|&end| end <= MAX_FILE_SIZE)
-            .ok_or(FilesystemError::FileTooLarge)?;
-
-        let mut processed = 0;
-        let mut block = [0; BLOCK_SIZE];
-
-        while processed < input.len() {
-            let position = offset + processed as u64;
-            let index = (position / BLOCK_SIZE as u64) as usize;
-            let start = (position % BLOCK_SIZE as u64) as usize;
-            let count = min(BLOCK_SIZE - start, input.len() - processed);
-
-            let existing = inode.block(index);
-
-            if let Some(physical) = existing {
-                if count != BLOCK_SIZE {
-                    self.device
-                        .read_block(physical, &mut block)
-                        .map_err(FilesystemError::Device)?;
-                }
-            } else {
-                block.fill(0);
-            }
-
-            block[start..start + count].copy_from_slice(&input[processed..processed + count]);
-
-            let physical = match existing {
-                Some(physical) => physical,
-                None => self.allocator.allocate(&mut self.device)?,
-            };
-
-            if let Err(error) = self.device.write_block(physical, &block) {
-                if existing.is_none() {
-                    self.allocator.free(&mut self.device, physical)?;
-                }
-
-                return Err(FilesystemError::Device(error));
-            }
-
-            let previous_size = inode.size();
-            let size = previous_size.max(position + count as u64);
-
-            if existing.is_none() {
-                inode
-                    .set_block(index, Some(physical))
-                    .map_err(|_| FilesystemError::InvalidReference)?;
-            }
-
-            if size != previous_size {
-                inode
-                    .set_size(size)
-                    .map_err(|_| FilesystemError::FileTooLarge)?;
-            }
-
-            if existing.is_none() || size != previous_size {
-                inode.write(&mut self.device, id)?;
-            }
-
-            processed += count;
-        }
-
-        Ok(processed)
+        self.write_data(id, &mut inode, offset, input)
     }
 
     /// Reads and validates a regular file inode.
@@ -154,7 +56,9 @@ impl<D: BlockDevice> Filesystem<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::BLOCK_SIZE;
     use crate::error::AllocatorError;
+    use crate::inode::MAX_FILE_SIZE;
     use crate::memory::MemoryDevice;
 
     #[test]

@@ -93,6 +93,14 @@ pub enum FilesystemError<E> {
     NotAFile,
     /// The requested write exceeds the maximum file size.
     FileTooLarge,
+    /// The requested inode is not a directory.
+    NotADirectory,
+    /// The directory contains invalid data.
+    InvalidDirectory,
+    /// The directory entry name is invalid.
+    InvalidName,
+    /// An entry with the same name already exists.
+    AlreadyExists,
 }
 
 macro_rules! storage_error {
@@ -154,6 +162,10 @@ impl<E: fmt::Display> fmt::Display for FilesystemError<E> {
             Self::InvalidReference => f.write_str("Invalid block reference"),
             Self::NotAFile => f.write_str("Inode is not a regular file"),
             Self::FileTooLarge => f.write_str("Maximum file size exceeded"),
+            Self::NotADirectory => f.write_str("Inode is not a directory"),
+            Self::InvalidDirectory => f.write_str("Invalid directory data"),
+            Self::InvalidName => f.write_str("Invalid directory entry name"),
+            Self::AlreadyExists => f.write_str("Directory entry already exists"),
         }
     }
 }
