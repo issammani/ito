@@ -12,6 +12,7 @@ mod directory;
 mod io;
 mod lifecycle;
 mod observer;
+mod optimization;
 mod path;
 mod physical;
 mod relocation;
