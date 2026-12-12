@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod block;
 pub mod memory;
+pub mod superblock;
 
 #[cfg(feature = "std")]
 pub mod file;
