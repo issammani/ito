@@ -10,6 +10,7 @@ pub use crate::error::FilesystemError;
 mod directory;
 mod io;
 mod lifecycle;
+mod path;
 mod storage;
 
 /// An Ito filesystem backed by a block device.
