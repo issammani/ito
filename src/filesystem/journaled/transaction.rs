@@ -1,11 +1,13 @@
-//! Atomic execution of filesystem operations.
+//! Atomic execution and recovery of filesystem operations.
 
 use crate::block::BlockDevice;
 use crate::error::FilesystemError;
+use crate::inode::InodeKind;
 use crate::observer::{AccessObserver, NoTracking, TransactionObserver};
 use crate::transaction::{TransactionDevice, TransactionError, TransactionState};
 
 use super::super::Filesystem;
+use super::JournaledFilesystem;
 
 impl<'a, D: BlockDevice> Filesystem<TransactionDevice<'a, D>, NoTracking> {
     /// Executes filesystem operations atomically.
@@ -26,6 +28,41 @@ impl<'a, D: BlockDevice, T: AccessObserver>
         operation: impl FnOnce(&mut Self) -> Result<R, FilesystemError<TransactionError<D::Error>>>,
     ) -> Result<R, FilesystemError<TransactionError<D::Error>>> {
         execute(self, operation)
+    }
+}
+
+impl<'a, D: BlockDevice, T: AccessObserver> Filesystem<TransactionDevice<'a, D>, T> {
+    /// Returns whether the filesystem requires journal recovery.
+    pub fn requires_recovery(&self) -> bool {
+        self.device.state() == TransactionState::RecoveryRequired
+    }
+
+    /// Recovers pending physical changes and detaches the observer.
+    ///
+    /// An uncertain commit may have changed inode ownership or file
+    /// contents without publishing the corresponding observations.
+    ///
+    /// Attach a fresh observer after successful recovery.
+    pub fn recover(
+        self,
+    ) -> Result<JournaledFilesystem<'a, D>, FilesystemError<TransactionError<D::Error>>> {
+        let mut filesystem = self.without_observer();
+
+        filesystem
+            .device
+            .recover()
+            .map_err(FilesystemError::Device)?;
+
+        let root = filesystem.root();
+        let inode = filesystem.inode(root)?;
+
+        if inode.kind() != InodeKind::Directory {
+            return Err(FilesystemError::InvalidRoot);
+        }
+
+        filesystem.validate_references(root, &inode)?;
+
+        Ok(filesystem)
     }
 }
 
@@ -78,7 +115,6 @@ fn execute<'a, D: BlockDevice, T: AccessObserver, R>(
 mod tests {
     use super::*;
     use crate::block::{BLOCK_SIZE, Block};
-    use crate::inode::InodeKind;
     use crate::memory::MemoryDevice;
     use crate::tracking::{AccessEntry, AccessTracker, BlockKey};
     use crate::transaction::StagedBlock;
@@ -353,5 +389,76 @@ mod tests {
 
         assert!(fs.observer().inner().is_empty());
         assert_eq!(fs.device.state(), TransactionState::Idle);
+    }
+
+    #[test]
+    fn clean_filesystem_can_recover() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+
+        let fs = setup(&mut blocks, &mut slots);
+        let root = fs.root();
+
+        assert!(!fs.requires_recovery());
+
+        let mut fs = fs.recover().unwrap();
+
+        assert!(!fs.requires_recovery());
+        assert_eq!(fs.root(), root);
+        assert_eq!(fs.inode(root).unwrap().kind(), InodeKind::Directory);
+    }
+
+    #[test]
+    fn recovery_preserves_committed_contents() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+
+        let mut fs = setup(&mut blocks, &mut slots);
+
+        let id = fs
+            .transaction(|fs| {
+                let id = fs.create(InodeKind::File)?;
+
+                fs.write(id, 0, b"persistent")?;
+
+                Ok(id)
+            })
+            .unwrap();
+
+        let mut fs = fs.recover().unwrap();
+        let mut output = [0; 10];
+
+        assert_eq!(fs.read(id, 0, &mut output).unwrap(), 10);
+        assert_eq!(&output, b"persistent");
+    }
+
+    #[test]
+    fn recovery_detaches_observer() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+        let mut entries = [AccessEntry::new(); 4];
+        let mut observations = [None; 8];
+
+        let observer =
+            TransactionObserver::new(AccessTracker::new(&mut entries), &mut observations);
+
+        let mut fs = setup(&mut blocks, &mut slots).with_observer(observer);
+
+        let id = fs
+            .transaction(|fs| {
+                let id = fs.create(InodeKind::File)?;
+
+                fs.write(id, 0, b"hello")?;
+
+                Ok(id)
+            })
+            .unwrap();
+
+        assert!(!fs.observer().inner().is_empty());
+
+        let mut fs = fs.recover().unwrap();
+
+        assert_eq!(size_of_val(fs.observer()), 0);
+        assert_eq!(fs.inode(id).unwrap().size(), 5);
     }
 }
