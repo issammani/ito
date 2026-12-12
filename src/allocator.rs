@@ -3,6 +3,7 @@
 pub use crate::error::AllocatorError;
 
 use crate::block::{BLOCK_SIZE, Block, BlockDevice, BlockId};
+use crate::mapping::MAX_BLOCK_ADDRESS;
 
 /// Number of physical blocks tracked by one allocation table block.
 const ENTRIES_PER_BLOCK: u64 = BLOCK_SIZE as u64 * 4;
@@ -61,6 +62,11 @@ impl Allocator {
     /// Assumes the device has already been formatted.
     pub fn open<D: BlockDevice>(device: &D) -> Result<Self, AllocatorError<D::Error>> {
         let block_count = device.block_count();
+
+        if block_count > MAX_BLOCK_ADDRESS + 1 {
+            return Err(AllocatorError::OutOfBounds);
+        }
+
         let bitmap_count = block_count.div_ceil(ENTRIES_PER_BLOCK);
         let data_start = BITMAP_START + bitmap_count;
 

@@ -3,6 +3,8 @@
 pub use crate::error::InodeError;
 
 use crate::block::{BLOCK_SIZE, Block, BlockDevice, BlockId};
+use crate::block_ref::BlockRef;
+use crate::mapping::{BlockMapping, MAPPING_SIZE};
 
 /// Address of an inode on the device.
 pub type InodeId = BlockId;
@@ -10,11 +12,8 @@ pub type InodeId = BlockId;
 /// Size of the inode header in bytes.
 const HEADER_SIZE: usize = 16;
 
-/// Size of an encoded block reference in bytes.
-const REFERENCE_SIZE: usize = size_of::<BlockId>();
-
 /// Maximum number of direct block references per inode.
-pub const MAX_BLOCKS: usize = (BLOCK_SIZE - HEADER_SIZE) / REFERENCE_SIZE;
+pub const MAX_BLOCKS: usize = (BLOCK_SIZE - HEADER_SIZE) / MAPPING_SIZE;
 
 /// Maximum logical size supported by an inode.
 pub const MAX_FILE_SIZE: u64 = MAX_BLOCKS as u64 * BLOCK_SIZE as u64;
@@ -34,7 +33,7 @@ pub enum InodeKind {
 pub struct Inode {
     kind: InodeKind,
     size: u64,
-    blocks: [BlockId; MAX_BLOCKS],
+    blocks: [BlockMapping; MAX_BLOCKS],
 }
 
 impl Inode {
@@ -43,7 +42,7 @@ impl Inode {
         Self {
             kind,
             size: 0,
-            blocks: [0; MAX_BLOCKS],
+            blocks: [BlockMapping::zero(); MAX_BLOCKS],
         }
     }
 
@@ -70,12 +69,13 @@ impl Inode {
 
     /// Returns the physical address of a logical block.
     ///
-    /// An absent reference represents an unallocated block.
+    /// For compressed blocks, this is the containing packed page.
+    /// Use `reference` to obtain the complete physical representation.
     pub fn block(&self, index: usize) -> Option<BlockId> {
-        self.blocks.get(index).copied().filter(|&id| id != 0)
+        self.reference(index)?.address()
     }
 
-    /// Updates a logical block reference.
+    /// Updates a logical block with a raw physical address.
     ///
     /// Passing `None` clears the reference.
     pub fn set_block(
@@ -83,13 +83,35 @@ impl Inode {
         index: usize,
         id: Option<BlockId>,
     ) -> Result<(), InodeError<core::convert::Infallible>> {
-        let block = self.blocks.get_mut(index).ok_or(InodeError::OutOfBounds)?;
-
-        if id == Some(0) {
-            return Err(InodeError::InvalidBlock);
+        if index >= MAX_BLOCKS {
+            return Err(InodeError::OutOfBounds);
         }
 
-        *block = id.unwrap_or(0);
+        let reference = match id {
+            Some(id) => BlockRef::raw(id).ok_or(InodeError::InvalidBlock)?,
+            None => BlockRef::zero(),
+        };
+
+        self.set_reference(index, reference)
+    }
+
+    /// Returns the physical representation of a logical block.
+    ///
+    /// An unallocated logical block has a zero reference.
+    /// Returns `None` for an out-of-bounds index.
+    pub fn reference(&self, index: usize) -> Option<BlockRef> {
+        self.blocks.get(index)?.reference()
+    }
+
+    /// Updates the physical representation of a logical block.
+    pub fn set_reference(
+        &mut self,
+        index: usize,
+        reference: BlockRef,
+    ) -> Result<(), InodeError<core::convert::Infallible>> {
+        let block = self.blocks.get_mut(index).ok_or(InodeError::OutOfBounds)?;
+
+        *block = BlockMapping::new(reference).ok_or(InodeError::InvalidBlock)?;
 
         Ok(())
     }
@@ -119,13 +141,27 @@ impl Inode {
             return Err(InodeError::InvalidBlock);
         }
 
-        if self.blocks.iter().any(|&id| id >= device.block_count()) {
-            return Err(InodeError::InvalidBlock);
+        for mapping in &self.blocks {
+            Self::validate_mapping(mapping, device.block_count())?;
         }
 
         device
             .write_block(id, &self.encode())
             .map_err(InodeError::Device)
+    }
+
+    /// Validates a mapping against the device capacity.
+    fn validate_mapping<E>(mapping: &BlockMapping, block_count: u64) -> Result<(), InodeError<E>> {
+        let reference = mapping.reference().ok_or(InodeError::InvalidBlock)?;
+
+        if reference
+            .address()
+            .is_some_and(|address| address >= block_count)
+        {
+            return Err(InodeError::InvalidBlock);
+        }
+
+        Ok(())
     }
 
     /// Encodes the inode into its on-disk representation.
@@ -135,11 +171,11 @@ impl Inode {
         block[0] = self.kind as u8;
         block[8..16].copy_from_slice(&self.size.to_le_bytes());
 
-        for (bytes, id) in block[HEADER_SIZE..]
-            .chunks_exact_mut(REFERENCE_SIZE)
+        for (bytes, mapping) in block[HEADER_SIZE..]
+            .chunks_exact_mut(MAPPING_SIZE)
             .zip(self.blocks.iter())
         {
-            bytes.copy_from_slice(&id.to_le_bytes());
+            bytes.copy_from_slice(&mapping.encode());
         }
 
         block
@@ -162,15 +198,16 @@ impl Inode {
         let mut inode = Self::new(kind);
         inode.size = size;
 
-        for (bytes, id) in block[HEADER_SIZE..]
-            .chunks_exact(REFERENCE_SIZE)
+        for (bytes, mapping) in block[HEADER_SIZE..]
+            .chunks_exact(MAPPING_SIZE)
             .zip(inode.blocks.iter_mut())
         {
-            *id = BlockId::from_le_bytes(bytes.try_into().unwrap());
+            let decoded =
+                BlockMapping::decode(bytes.try_into().unwrap()).ok_or(InodeError::InvalidBlock)?;
 
-            if *id >= block_count {
-                return Err(InodeError::InvalidBlock);
-            }
+            Self::validate_mapping(&decoded, block_count)?;
+
+            *mapping = decoded;
         }
 
         Ok(inode)

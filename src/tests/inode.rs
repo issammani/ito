@@ -1,5 +1,8 @@
 use super::*;
+use crate::encoding::Encoding;
+use crate::mapping::MAX_BLOCK_ADDRESS;
 use crate::memory::MemoryDevice;
+use crate::packed::HEADER_SIZE as PACKED_HEADER_SIZE;
 
 #[test]
 fn creates_empty_file() {
@@ -171,4 +174,152 @@ fn on_disk_representation() {
     assert_eq!(&block[8..16], &42u64.to_le_bytes());
     assert_eq!(&block[16..24], &3u64.to_le_bytes());
     assert!(block[24..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn preserves_inode_capacity() {
+    assert_eq!(MAX_BLOCKS, 510);
+    assert_eq!(MAX_FILE_SIZE, 2_088_960);
+    assert_eq!(size_of::<BlockMapping>(), 8);
+}
+
+#[test]
+fn initializes_zero_references() {
+    let inode = Inode::new(InodeKind::File);
+
+    for index in 0..MAX_BLOCKS {
+        assert_eq!(inode.reference(index), Some(BlockRef::zero()));
+    }
+
+    assert_eq!(inode.reference(MAX_BLOCKS), None);
+}
+
+#[test]
+fn stores_raw_reference() {
+    let mut inode = Inode::new(InodeKind::File);
+    let reference = BlockRef::raw(4).unwrap();
+
+    inode.set_reference(0, reference).unwrap();
+
+    assert_eq!(inode.reference(0), Some(reference));
+    assert_eq!(inode.block(0), Some(4));
+}
+
+#[test]
+fn stores_compressed_reference() {
+    let mut inode = Inode::new(InodeKind::File);
+
+    let reference = BlockRef::new(4, PACKED_HEADER_SIZE as u16, 32, Encoding::Rle).unwrap();
+
+    inode.set_reference(0, reference).unwrap();
+
+    assert_eq!(inode.reference(0), Some(reference));
+    assert_eq!(inode.block(0), Some(4));
+}
+
+#[test]
+fn clears_compressed_reference() {
+    let mut inode = Inode::new(InodeKind::File);
+
+    let reference = BlockRef::new(4, PACKED_HEADER_SIZE as u16, 32, Encoding::Rle).unwrap();
+
+    inode.set_reference(0, reference).unwrap();
+    inode.set_reference(0, BlockRef::zero()).unwrap();
+
+    assert_eq!(inode.reference(0), Some(BlockRef::zero()));
+    assert_eq!(inode.block(0), None);
+}
+
+#[test]
+fn rejects_unrepresentable_reference() {
+    let mut inode = Inode::new(InodeKind::File);
+    let original = BlockRef::raw(4).unwrap();
+    let invalid = BlockRef::raw(MAX_BLOCK_ADDRESS + 1).unwrap();
+
+    inode.set_reference(0, original).unwrap();
+
+    assert_eq!(
+        inode.set_reference(0, invalid),
+        Err(InodeError::InvalidBlock)
+    );
+
+    assert_eq!(inode.reference(0), Some(original));
+}
+
+#[test]
+fn rejects_out_of_bounds_mapping() {
+    let mut inode = Inode::new(InodeKind::File);
+
+    assert_eq!(
+        inode.set_reference(MAX_BLOCKS, BlockRef::zero()),
+        Err(InodeError::OutOfBounds)
+    );
+}
+
+#[test]
+fn persists_mixed_references() {
+    let mut blocks = [[0; BLOCK_SIZE]; 8];
+    let mut device = MemoryDevice::new(&mut blocks);
+    let mut inode = Inode::new(InodeKind::File);
+
+    let references = [
+        BlockRef::raw(3).unwrap(),
+        BlockRef::zero(),
+        BlockRef::new(4, 128, 32, Encoding::Rle).unwrap(),
+        BlockRef::new(4, 192, 64, Encoding::Rle).unwrap(),
+    ];
+
+    inode.set_size(MAX_FILE_SIZE).unwrap();
+
+    for (index, reference) in references.iter().copied().enumerate() {
+        inode.set_reference(index, reference).unwrap();
+    }
+
+    inode.set_reference(MAX_BLOCKS - 1, references[2]).unwrap();
+
+    inode.write(&mut device, 2).unwrap();
+
+    let opened = Inode::read(&mut device, 2).unwrap();
+
+    assert_eq!(opened, inode);
+
+    for (index, reference) in references.iter().copied().enumerate() {
+        assert_eq!(opened.reference(index), Some(reference));
+    }
+
+    assert_eq!(opened.reference(MAX_BLOCKS - 1), Some(references[2]));
+}
+
+#[test]
+fn rejects_malformed_stored_mapping() {
+    let mut inode = Inode::new(InodeKind::File);
+
+    inode.set_block(0, Some(3)).unwrap();
+
+    let mut block = inode.encode();
+
+    block[23] = u8::MAX;
+
+    assert_eq!(
+        Inode::decode::<core::convert::Infallible>(&block, 8),
+        Err(InodeError::InvalidBlock)
+    );
+}
+
+#[test]
+fn rejects_compressed_reference_outside_device() {
+    let mut blocks = [[0; BLOCK_SIZE]; 4];
+    let mut device = MemoryDevice::new(&mut blocks);
+    let mut inode = Inode::new(InodeKind::File);
+
+    let reference = BlockRef::new(4, PACKED_HEADER_SIZE as u16, 32, Encoding::Rle).unwrap();
+
+    inode.set_reference(0, reference).unwrap();
+
+    assert_eq!(inode.write(&mut device, 2), Err(InodeError::InvalidBlock));
+
+    assert_eq!(
+        Inode::decode::<core::convert::Infallible>(&inode.encode(), 4),
+        Err(InodeError::InvalidBlock)
+    );
 }

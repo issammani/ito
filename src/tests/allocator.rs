@@ -1,6 +1,31 @@
 use super::*;
 use crate::memory::MemoryDevice;
 
+/// A device used to validate capacity without performing physical I/O.
+struct CapacityDevice {
+    count: u64,
+}
+
+impl BlockDevice for CapacityDevice {
+    type Error = core::convert::Infallible;
+
+    fn block_count(&self) -> u64 {
+        self.count
+    }
+
+    fn read_block(&mut self, _id: BlockId, _block: &mut Block) -> Result<(), Self::Error> {
+        panic!("Capacity validation must not read blocks");
+    }
+
+    fn write_block(&mut self, _id: BlockId, _block: &Block) -> Result<(), Self::Error> {
+        panic!("Capacity validation must not write blocks");
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        panic!("Capacity validation must not flush blocks");
+    }
+}
+
 #[test]
 fn rejects_small_device() {
     let mut blocks = [[0; BLOCK_SIZE]; 2];
@@ -235,5 +260,38 @@ fn persists_block_kinds() {
     assert_eq!(
         allocator.kind(&mut device, packed).unwrap(),
         Some(BlockKind::Raw)
+    );
+}
+
+#[test]
+fn supports_maximum_device_capacity() {
+    let device = CapacityDevice {
+        count: MAX_BLOCK_ADDRESS + 1,
+    };
+
+    let allocator = Allocator::open(&device).unwrap();
+
+    assert_eq!(
+        allocator.data_start(),
+        BITMAP_START + device.count.div_ceil(ENTRIES_PER_BLOCK)
+    );
+}
+
+#[test]
+fn rejects_unrepresentable_device_capacity() {
+    let device = CapacityDevice {
+        count: MAX_BLOCK_ADDRESS + 2,
+    };
+
+    assert_eq!(Allocator::open(&device), Err(AllocatorError::OutOfBounds));
+}
+
+#[test]
+fn rejects_oversized_device_before_formatting() {
+    let mut device = CapacityDevice { count: u64::MAX };
+
+    assert_eq!(
+        Allocator::format(&mut device),
+        Err(AllocatorError::OutOfBounds)
     );
 }

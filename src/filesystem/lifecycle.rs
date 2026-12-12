@@ -2,6 +2,7 @@
 
 use crate::allocator::{Allocator, BlockKind};
 use crate::block::{BLOCK_SIZE, BlockDevice};
+use crate::encoding::Encoding;
 use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind, MAX_BLOCKS};
 use crate::superblock::Superblock;
@@ -108,11 +109,16 @@ impl<D: BlockDevice> Filesystem<D> {
         let logical_blocks = inode.size().div_ceil(BLOCK_SIZE as u64) as usize;
 
         for index in 0..MAX_BLOCKS {
-            let Some(block) = inode.block(index) else {
+            let reference = inode
+                .reference(index)
+                .ok_or(FilesystemError::InvalidReference)?;
+
+            let Some(block) = reference.address() else {
                 continue;
             };
 
-            if index >= logical_blocks
+            if reference.encoding() != Encoding::Raw
+                || index >= logical_blocks
                 || block == id
                 || block == self.root
                 || block < self.allocator.data_start()
@@ -137,7 +143,9 @@ impl<D: BlockDevice> Filesystem<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_ref::BlockRef;
     use crate::memory::MemoryDevice;
+    use crate::packed::HEADER_SIZE;
 
     #[test]
     fn rejects_references_beyond_logical_size() {
@@ -217,5 +225,38 @@ mod tests {
                 Some(kind)
             );
         }
+    }
+
+    #[test]
+    fn rejects_compressed_mapping_to_raw_block() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+        let physical = fs.allocator.allocate(&mut fs.device).unwrap();
+
+        let reference = BlockRef::new(physical, HEADER_SIZE as u16, 32, Encoding::Rle).unwrap();
+
+        let mut inode = fs.inode(id).unwrap();
+
+        inode.set_reference(0, reference).unwrap();
+        inode.set_size(BLOCK_SIZE as u64).unwrap();
+        inode.write(&mut fs.device, id).unwrap();
+
+        assert_eq!(
+            fs.read(id, 0, &mut [0]),
+            Err(FilesystemError::InvalidReference)
+        );
+
+        assert_eq!(
+            fs.write(id, 0, &[42]),
+            Err(FilesystemError::InvalidReference)
+        );
+
+        assert_eq!(fs.remove(id), Err(FilesystemError::InvalidReference));
+
+        assert_eq!(
+            fs.allocator.kind(&mut fs.device, physical).unwrap(),
+            Some(BlockKind::Raw)
+        );
     }
 }
