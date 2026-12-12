@@ -3,26 +3,24 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-
     working_dir: /ito
-
     stdin_open: true
     tty: true
-
     volumes:
       - ..:/ito
       - cargo-registry:/usr/local/cargo/registry
       - cargo-git:/usr/local/cargo/git
       - cargo-target:/build
-
     environment:
       CARGO_TARGET_DIR: /build
-
     devices:
       - /dev/fuse:/dev/fuse
-
+    device_cgroup_rules:
+      - "b 7:* rwm"
+      - "c 10:237 rwm"
     cap_add:
       - SYS_ADMIN
+      - MKNOD
 
 volumes:
   cargo-registry:
