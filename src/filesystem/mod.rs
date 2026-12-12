@@ -17,6 +17,7 @@ mod optimization;
 mod path;
 mod physical;
 mod relocation;
+mod rename;
 mod resize;
 mod storage;
 
