@@ -7,6 +7,7 @@ use crate::superblock::Superblock;
 
 pub use crate::error::FilesystemError;
 
+mod io;
 mod lifecycle;
 
 /// An Ito filesystem backed by a block device.

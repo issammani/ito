@@ -89,6 +89,10 @@ pub enum FilesystemError<E> {
     DirectoryNotEmpty,
     /// The inode contains invalid block references.
     InvalidReference,
+    /// The requested inode is not a regular file.
+    NotAFile,
+    /// The requested write exceeds the maximum file size.
+    FileTooLarge,
 }
 
 macro_rules! storage_error {
@@ -148,6 +152,8 @@ impl<E: fmt::Display> fmt::Display for FilesystemError<E> {
             Self::RemoveRoot => f.write_str("Cannot remove root directory"),
             Self::DirectoryNotEmpty => f.write_str("Directory is not empty"),
             Self::InvalidReference => f.write_str("Invalid block reference"),
+            Self::NotAFile => f.write_str("Inode is not a regular file"),
+            Self::FileTooLarge => f.write_str("Maximum file size exceeded"),
         }
     }
 }
