@@ -19,6 +19,7 @@ pub mod entropy;
 pub mod error;
 pub mod filesystem;
 pub mod inode;
+pub mod mapping;
 pub mod memory;
 pub mod packed;
 pub mod superblock;
