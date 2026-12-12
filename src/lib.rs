@@ -7,9 +7,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 extern crate std;
 
+pub mod access;
 pub mod allocator;
 pub mod block;
 pub mod block_ref;
