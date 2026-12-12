@@ -11,6 +11,7 @@ mod directory;
 mod io;
 mod lifecycle;
 mod path;
+mod physical;
 mod storage;
 
 /// An Ito filesystem backed by a block device.
