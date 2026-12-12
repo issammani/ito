@@ -7,5 +7,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "std")]
+extern crate std;
+
 pub mod block;
 pub mod memory;
+
+#[cfg(feature = "std")]
+pub mod file;
