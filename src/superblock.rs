@@ -8,7 +8,7 @@ use crate::block::{BLOCK_SIZE, Block, BlockDevice, BlockId};
 const MAGIC: [u8; 8] = *b"ITOFS\0\0\0";
 
 /// Current on-disk format version.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Location of the superblock.
 pub const SUPERBLOCK_ID: BlockId = 0;

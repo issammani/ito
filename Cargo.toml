@@ -1,6 +1,6 @@
 [package]
 name = "ito"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "An adaptive, self-organizing filesystem"
 license = "MIT"
@@ -15,4 +15,8 @@ std = []
 [[bench]]
 name = "storage"
 harness = false
+required-features = ["std"]
+
+[[example]]
+name = "persistent"
 required-features = ["std"]
