@@ -2,9 +2,10 @@
 
 use core::cmp::min;
 
-use crate::block::{BLOCK_SIZE, BlockDevice};
+use crate::block::{BLOCK_SIZE, Block, BlockDevice};
+use crate::block_ref::BlockRef;
 use crate::error::FilesystemError;
-use crate::inode::{Inode, InodeId, MAX_FILE_SIZE};
+use crate::inode::{Inode, InodeId, InodeKind, MAX_FILE_SIZE};
 
 use super::Filesystem;
 
@@ -30,17 +31,13 @@ impl<D: BlockDevice> Filesystem<D> {
             let start = (position % BLOCK_SIZE as u64) as usize;
             let count = min(BLOCK_SIZE - start, length - processed);
 
-            let destination = &mut output[processed..processed + count];
+            let reference = inode
+                .reference(index)
+                .ok_or(FilesystemError::InvalidReference)?;
 
-            if let Some(physical) = inode.block(index) {
-                self.device
-                    .read_block(physical, &mut block)
-                    .map_err(FilesystemError::Device)?;
+            self.read_physical(reference, &mut block)?;
 
-                destination.copy_from_slice(&block[start..start + count]);
-            } else {
-                destination.fill(0);
-            }
+            output[processed..processed + count].copy_from_slice(&block[start..start + count]);
 
             processed += count;
         }
@@ -48,7 +45,7 @@ impl<D: BlockDevice> Filesystem<D> {
         Ok(processed)
     }
 
-    /// Writes data to an inode, allocating blocks when necessary.
+    /// Writes data using adaptive physical representations.
     pub(super) fn write_data(
         &mut self,
         id: InodeId,
@@ -74,56 +71,65 @@ impl<D: BlockDevice> Filesystem<D> {
             let start = (position % BLOCK_SIZE as u64) as usize;
             let count = min(BLOCK_SIZE - start, input.len() - processed);
 
-            let existing = inode.block(index);
+            let previous = inode
+                .reference(index)
+                .ok_or(FilesystemError::InvalidReference)?;
 
-            if let Some(physical) = existing {
-                if count != BLOCK_SIZE {
-                    self.device
-                        .read_block(physical, &mut block)
-                        .map_err(FilesystemError::Device)?;
-                }
-            } else {
-                block.fill(0);
+            if count != BLOCK_SIZE {
+                self.read_physical(previous, &mut block)?;
             }
 
             block[start..start + count].copy_from_slice(&input[processed..processed + count]);
 
-            let physical = match existing {
-                Some(physical) => physical,
-                None => self.allocator.allocate(&mut self.device)?,
-            };
+            let size = inode.size().max(position + count as u64);
 
-            if let Err(error) = self.device.write_block(physical, &block) {
-                if existing.is_none() {
-                    self.allocator.free(&mut self.device, physical)?;
-                }
-
-                return Err(FilesystemError::Device(error));
-            }
-
-            let previous_size = inode.size();
-            let size = previous_size.max(position + count as u64);
-
-            if existing.is_none() {
-                inode
-                    .set_block(index, Some(physical))
-                    .map_err(|_| FilesystemError::InvalidReference)?;
-            }
-
-            if size != previous_size {
-                inode
-                    .set_size(size)
-                    .map_err(|_| FilesystemError::FileTooLarge)?;
-            }
-
-            if existing.is_none() || size != previous_size {
-                inode.write(&mut self.device, id)?;
-            }
+            self.replace_data_block(id, inode, index, size, &block)?;
 
             processed += count;
         }
 
         Ok(processed)
+    }
+
+    /// Replaces a logical block and persists its new mapping.
+    fn replace_data_block(
+        &mut self,
+        id: InodeId,
+        inode: &mut Inode,
+        index: usize,
+        size: u64,
+        block: &Block,
+    ) -> Result<(), FilesystemError<D::Error>> {
+        let previous = inode
+            .reference(index)
+            .ok_or(FilesystemError::InvalidReference)?;
+
+        let reference = match inode.kind() {
+            InodeKind::File => self.store_physical(inode, previous, block)?,
+            InodeKind::Directory => self.store_raw(previous, block)?,
+        };
+
+        let previous_size = inode.size();
+
+        inode
+            .set_reference(index, reference)
+            .map_err(|_| FilesystemError::InvalidReference)?;
+
+        inode
+            .set_size(size)
+            .map_err(|_| FilesystemError::FileTooLarge)?;
+
+        if reference != previous || size != previous_size {
+            inode.write(&mut self.device, id)?;
+        }
+
+        // Release the previous representation only after persisting
+        // the replacement mapping.
+        if reference != previous {
+            self.release_physical(previous)?;
+        }
+
+        Ok(())
     }
 
     /// Shrinks an inode and releases unused trailing blocks.
@@ -137,33 +143,38 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(FilesystemError::InvalidReference);
         }
 
+        if size == inode.size() {
+            return Ok(());
+        }
+
         let previous = inode.size().div_ceil(BLOCK_SIZE as u64) as usize;
         let remaining = size.div_ceil(BLOCK_SIZE as u64) as usize;
-
-        // Clear unused bytes in the last retained block.
         let tail = (size % BLOCK_SIZE as u64) as usize;
 
-        if tail != 0
-            && let Some(physical) = inode.block(remaining - 1)
-        {
-            let mut block = [0; BLOCK_SIZE];
+        // Clear unused bytes in the last retained logical block.
+        if tail != 0 {
+            let index = remaining - 1;
 
-            self.device
-                .read_block(physical, &mut block)
-                .map_err(FilesystemError::Device)?;
+            let reference = inode
+                .reference(index)
+                .ok_or(FilesystemError::InvalidReference)?;
 
-            block[tail..].fill(0);
+            if !reference.is_zero() {
+                let mut block = [0; BLOCK_SIZE];
 
-            self.device
-                .write_block(physical, &block)
-                .map_err(FilesystemError::Device)?;
+                self.read_physical(reference, &mut block)?;
+
+                block[tail..].fill(0);
+
+                self.replace_data_block(id, inode, index, inode.size(), &block)?;
+            }
         }
 
         let original = inode.clone();
 
         for index in remaining..previous {
             inode
-                .set_block(index, None)
+                .set_reference(index, BlockRef::zero())
                 .map_err(|_| FilesystemError::InvalidReference)?;
         }
 
@@ -171,13 +182,15 @@ impl<D: BlockDevice> Filesystem<D> {
             .set_size(size)
             .map_err(|_| FilesystemError::FileTooLarge)?;
 
-        // Remove references before releasing physical storage.
+        // Remove mappings before reclaiming physical storage.
         inode.write(&mut self.device, id)?;
 
         for index in remaining..previous {
-            if let Some(physical) = original.block(index) {
-                self.allocator.free(&mut self.device, physical)?;
-            }
+            let reference = original
+                .reference(index)
+                .ok_or(FilesystemError::InvalidReference)?;
+
+            self.release_physical(reference)?;
         }
 
         Ok(())
