@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod allocator;
 pub mod block;
+pub mod inode;
 pub mod memory;
 pub mod superblock;
 
