@@ -8,3 +8,6 @@ mod staging;
 pub use device::{TransactionDevice, TransactionState};
 pub use error::TransactionError;
 pub use staging::StagedBlock;
+
+#[cfg(test)]
+mod allocation;
