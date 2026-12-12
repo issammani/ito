@@ -4,10 +4,12 @@ use core::fmt;
 
 use crate::block::Block;
 
+mod adaptive;
 mod raw;
 mod rle;
 mod zero;
 
+pub use adaptive::{Adaptive, Analysis, Representation};
 pub use raw::Raw;
 pub use rle::Rle;
 pub use zero::Zero;
