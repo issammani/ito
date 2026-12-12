@@ -13,6 +13,7 @@ extern crate std;
 pub mod allocator;
 pub mod block;
 pub mod directory;
+pub mod encoding;
 pub mod error;
 pub mod filesystem;
 pub mod inode;
