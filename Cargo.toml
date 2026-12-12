@@ -17,6 +17,11 @@ name = "storage"
 harness = false
 required-features = ["std"]
 
+[[bench]]
+name = "optimization"
+harness = false
+required-features = ["std"]
+
 [[example]]
 name = "persistent"
 required-features = ["std"]

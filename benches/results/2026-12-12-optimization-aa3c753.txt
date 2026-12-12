@@ -1,0 +1,24 @@
+Date: 2026-12-12
+Base commit: aa3c753
+CPU: Apple M4 Pro
+OS: 26.6.2
+Rust: rustc 1.89.0 (29483883e 2025-08-04)
+
+Ito: Adaptive optimization
+Logical blocks: 128
+Hot blocks: 32
+Device blocks: 256
+Training rounds: 8
+Read rounds: 16
+Iterations: 10
+Device: in-memory
+Statistic: median
+
+Mode            Raw    RLE   Data KiB    Savings   Read MiB/s  Optimize ms  Relocated
+------------------------------------------------------------------------------------------
+raw             128      0        512      0.00%       104.52         0.00          0
+adaptive          0    128         12     97.66%        51.34         0.00          0
+optimized        32     96        140     72.66%        57.72         2.83         32
+
+Optimized read speedup: 1.12x
+Estimated break-even: 337 subsequent hot-block reads
