@@ -1,0 +1,9 @@
+[package]
+name = "ito"
+version = "0.1.0"
+edition = "2024"
+description = "An adaptive, self-organizing filesystem"
+license = "MIT"
+publish = false
+
+[dependencies]
