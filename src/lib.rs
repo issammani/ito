@@ -10,6 +10,7 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod allocator;
 pub mod block;
 pub mod memory;
 pub mod superblock;
