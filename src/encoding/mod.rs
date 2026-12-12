@@ -5,9 +5,11 @@ use core::fmt;
 use crate::block::Block;
 
 mod raw;
+mod rle;
 mod zero;
 
 pub use raw::Raw;
+pub use rle::Rle;
 pub use zero::Zero;
 
 /// Identifies the physical representation of a logical block.
@@ -20,6 +22,8 @@ pub enum Encoding {
     Raw = 0,
     /// A block containing only zeros.
     Zero = 1,
+    /// Run-length encoded block contents.
+    Rle = 2,
 }
 
 impl Encoding {
@@ -28,6 +32,7 @@ impl Encoding {
         match id {
             0 => Some(Self::Raw),
             1 => Some(Self::Zero),
+            2 => Some(Self::Rle),
             _ => None,
         }
     }
@@ -88,18 +93,19 @@ mod tests {
     fn encoding_identifiers_are_stable() {
         assert_eq!(Encoding::Raw.id(), 0);
         assert_eq!(Encoding::Zero.id(), 1);
+        assert_eq!(Encoding::Rle.id(), 2);
     }
 
     #[test]
     fn round_trips_encoding_identifiers() {
-        for encoding in [Encoding::Raw, Encoding::Zero] {
+        for encoding in [Encoding::Raw, Encoding::Zero, Encoding::Rle] {
             assert_eq!(Encoding::from_id(encoding.id()), Some(encoding));
         }
     }
 
     #[test]
     fn rejects_unknown_encoding_identifiers() {
-        for id in 2..=u8::MAX {
+        for id in 3..=u8::MAX {
             assert_eq!(Encoding::from_id(id), None);
         }
     }
