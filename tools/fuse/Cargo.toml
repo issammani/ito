@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[[bin]]
+name = "ito"
+path = "src/main.rs"
+
 [dependencies]
 ito = { path = "../..", features = ["std"] }
 libc = "0.2"
