@@ -75,7 +75,11 @@ impl<D: BlockDevice> Adapter<'_, D> {
                 fs.remove_entry(parent, name)?;
                 Ok(())
             })
-            .map_err(errno)
+            .map_err(errno)?;
+
+        self.identities.invalidate(id);
+
+        Ok(())
     }
 
     pub(super) fn rename_node(
@@ -296,30 +300,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_removing_referenced_inode() {
+    fn removes_referenced_inode_without_reusing_identity() {
         let mut blocks = vec![[0; BLOCK_SIZE]; 64];
         let mut slots = [const { StagedBlock::new() }; 16];
 
         let mut adapter = setup(&mut blocks, &mut slots);
         let root = adapter.filesystem.root();
 
-        let id = adapter
-            .create_node(root, OsStr::new("file"), InodeKind::File)
+        let old = adapter
+            .create_node(root, OsStr::new("old"), InodeKind::File)
             .unwrap();
 
-        adapter.remember(id);
+        let old_identity = adapter.identify_inode(old);
 
-        assert_eq!(
-            adapter.remove_node(root, OsStr::new("file"), InodeKind::File,),
-            Err(libc::EBUSY)
-        );
+        adapter
+            .remove_node(root, OsStr::new("old"), InodeKind::File)
+            .unwrap();
 
-        decrement(&mut adapter.references, id, 1);
+        assert_eq!(adapter.to_ito(old_identity), Err(libc::ESTALE));
 
-        assert_eq!(
-            adapter.remove_node(root, OsStr::new("file"), InodeKind::File,),
-            Ok(())
-        );
+        let new = adapter
+            .create_node(root, OsStr::new("new"), InodeKind::File)
+            .unwrap();
+
+        let new_identity = adapter.identify_inode(new);
+
+        assert_ne!(old_identity, new_identity);
+        assert_eq!(adapter.to_ito(new_identity), Ok(new));
+        assert_eq!(adapter.to_ito(old_identity), Err(libc::ESTALE));
     }
 
     #[test]
