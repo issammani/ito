@@ -5,11 +5,13 @@ use crate::directory::{DirectoryEntry, ENTRY_SIZE};
 use crate::error::{AllocatorError, FilesystemError};
 use crate::inode::{Inode, InodeId, InodeKind, MAX_FILE_SIZE};
 
+use crate::observer::AccessObserver;
+
 use super::Filesystem;
 
 const ENTRY_BYTES: u64 = ENTRY_SIZE as u64;
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Creates a named object inside a directory.
     pub fn create_entry(
         &mut self,
@@ -185,7 +187,7 @@ impl<D: BlockDevice> Filesystem<D> {
     ) -> Result<DirectoryEntry, FilesystemError<D::Error>> {
         let mut bytes = [0; ENTRY_SIZE];
 
-        if self.read_data(directory, offset, &mut bytes)? != ENTRY_SIZE {
+        if self.read_data(None, directory, offset, &mut bytes)? != ENTRY_SIZE {
             return Err(FilesystemError::InvalidDirectory);
         }
 

@@ -8,9 +8,11 @@ use crate::error::FilesystemError;
 use crate::inode::{Inode, MAX_BLOCKS};
 use crate::packed::{PAYLOAD_CAPACITY, PackedError, PackedPage};
 
+use crate::observer::AccessObserver;
+
 use super::Filesystem;
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Reads and decodes a logical block.
     pub(super) fn read_physical(
         &mut self,

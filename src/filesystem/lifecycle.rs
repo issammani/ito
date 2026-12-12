@@ -7,6 +7,8 @@ use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind, MAX_BLOCKS};
 use crate::superblock::Superblock;
 
+use crate::observer::{AccessObserver, NoTracking};
+
 use super::Filesystem;
 
 impl<D: BlockDevice> Filesystem<D> {
@@ -30,6 +32,7 @@ impl<D: BlockDevice> Filesystem<D> {
             superblock,
             allocator,
             root,
+            observer: NoTracking,
         })
     }
 
@@ -44,6 +47,7 @@ impl<D: BlockDevice> Filesystem<D> {
             superblock,
             allocator,
             root,
+            observer: NoTracking,
         };
 
         let inode = filesystem.inode(root)?;
@@ -56,7 +60,9 @@ impl<D: BlockDevice> Filesystem<D> {
 
         Ok(filesystem)
     }
+}
 
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Creates an empty, unlinked filesystem object.
     pub fn create(&mut self, kind: InodeKind) -> Result<InodeId, FilesystemError<D::Error>> {
         let id = self
@@ -68,6 +74,8 @@ impl<D: BlockDevice> Filesystem<D> {
 
             return Err(error.into());
         }
+
+        self.observer.remove_inode(id);
 
         Ok(id)
     }
@@ -91,6 +99,8 @@ impl<D: BlockDevice> Filesystem<D> {
         self.shrink_data(id, &mut inode, 0)?;
 
         self.allocator.free(&mut self.device, id)?;
+
+        self.observer.remove_inode(id);
 
         Ok(())
     }

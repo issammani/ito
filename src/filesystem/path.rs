@@ -5,9 +5,11 @@ use crate::directory::DirectoryEntry;
 use crate::error::FilesystemError;
 use crate::inode::{InodeId, InodeKind};
 
+use crate::observer::AccessObserver;
+
 use super::Filesystem;
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Resolves an absolute path to an inode.
     ///
     /// All components are validated before traversal begins.

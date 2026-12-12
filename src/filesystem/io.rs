@@ -4,9 +4,11 @@ use crate::block::BlockDevice;
 use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind};
 
+use crate::observer::AccessObserver;
+
 use super::Filesystem;
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Reads file contents starting at the given byte offset.
     ///
     /// Returns the number of bytes read. Reading beyond the end
@@ -19,7 +21,7 @@ impl<D: BlockDevice> Filesystem<D> {
     ) -> Result<usize, FilesystemError<D::Error>> {
         let inode = self.file_inode(id)?;
 
-        self.read_data(&inode, offset, output)
+        self.read_data(Some(id), &inode, offset, output)
     }
 
     /// Writes file contents starting at the given byte offset.

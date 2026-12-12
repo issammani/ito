@@ -3,6 +3,7 @@
 use crate::allocator::{Allocator, BlockKind};
 use crate::block::BlockDevice;
 use crate::inode::{Inode, InodeId};
+use crate::observer::{AccessObserver, NoTracking};
 use crate::superblock::Superblock;
 
 pub use crate::error::FilesystemError;
@@ -10,19 +11,23 @@ pub use crate::error::FilesystemError;
 mod directory;
 mod io;
 mod lifecycle;
+mod observer;
 mod path;
 mod physical;
 mod storage;
 
 /// An Ito filesystem backed by a block device.
-pub struct Filesystem<D: BlockDevice> {
+///
+/// Access observation is optional and disabled by default.
+pub struct Filesystem<D: BlockDevice, T: AccessObserver = NoTracking> {
     device: D,
     superblock: Superblock,
     allocator: Allocator,
     root: InodeId,
+    observer: T,
 }
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Returns the root directory inode.
     pub fn root(&self) -> InodeId {
         self.root

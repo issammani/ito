@@ -2,17 +2,23 @@
 
 use core::cmp::min;
 
+use crate::access::AccessKind;
+use crate::tracking::BlockKey;
+
 use crate::block::{BLOCK_SIZE, Block, BlockDevice};
 use crate::block_ref::BlockRef;
 use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind, MAX_FILE_SIZE};
 
+use crate::observer::AccessObserver;
+
 use super::Filesystem;
 
-impl<D: BlockDevice> Filesystem<D> {
+impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
     /// Reads data from an inode.
     pub(super) fn read_data(
         &mut self,
+        id: Option<InodeId>,
         inode: &Inode,
         offset: u64,
         output: &mut [u8],
@@ -38,6 +44,11 @@ impl<D: BlockDevice> Filesystem<D> {
             self.read_physical(reference, &mut block)?;
 
             output[processed..processed + count].copy_from_slice(&block[start..start + count]);
+
+            if let Some(id) = id {
+                self.observer
+                    .record(BlockKey::new(id, index), AccessKind::Read);
+            }
 
             processed += count;
         }
@@ -84,6 +95,11 @@ impl<D: BlockDevice> Filesystem<D> {
             let size = inode.size().max(position + count as u64);
 
             self.replace_data_block(id, inode, index, size, &block)?;
+
+            if inode.kind() == InodeKind::File {
+                self.observer
+                    .record(BlockKey::new(id, index), AccessKind::Write);
+            }
 
             processed += count;
         }
