@@ -20,6 +20,7 @@ pub mod error;
 pub mod filesystem;
 pub mod inode;
 pub mod memory;
+pub mod packed;
 pub mod superblock;
 
 #[cfg(feature = "std")]
