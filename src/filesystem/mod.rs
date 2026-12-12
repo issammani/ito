@@ -17,6 +17,7 @@ mod optimization;
 mod path;
 mod physical;
 mod relocation;
+mod resize;
 mod storage;
 
 pub use journaled::{JournaledError, JournaledFilesystem};
@@ -41,7 +42,7 @@ impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
 
     /// Returns the number of filesystem-visible physical blocks.
     ///
-    /// Excludes the journal region on journaled filesystems.
+    /// Reserved journal blocks are excluded.
     pub fn block_count(&self) -> u64 {
         self.superblock.block_count()
     }
