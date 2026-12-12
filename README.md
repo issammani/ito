@@ -1,451 +1,660 @@
-# ito
+# ito (糸)
 
 An adaptive, self-organizing filesystem written in Rust.
 
 Ito explores two ideas:
 
-- **Entropy-aware storage:** adapting the physical representation of data to its statistical properties.
-- **Self-organizing storage:** adapting the representation and placement of data to observed access patterns.
+- **Adaptive storage:** choosing how data is physically represented based on its contents.
+- **Self-organizing storage:** adapting physical storage based on how data is accessed.
 
-The goal is to explore how a filesystem can improve its storage efficiency and access performance over time without application intervention.
+Instead of treating every block equally, Ito distinguishes between
+logical data, physical representation and access behavior.
 
-## Principles
+Ito is an experimental filesystem, not intended for production use.
 
-- Dependency-free core.
-- `no_std` compatibility.
-- No unsafe code.
-- Simplicity before optimization.
-- Measurable improvements.
+## Features
+
+- Dependency-free filesystem core.
+- `no_std` support.
+- No unsafe code in the filesystem core.
+- Fixed 4 KiB logical blocks.
+- Sparse files and zero-block elimination.
+- Adaptive run-length encoding.
+- Packed physical storage.
+- Automatic fallback to raw storage.
+- Access frequency and recency tracking.
+- Block locality tracking.
+- Cost-based representation selection.
+- Explicit block relocation and file optimization.
+- Persistent disk images.
+- Write-ahead redo journaling.
+- Transactional filesystem operations.
+- Crash recovery.
+- Hierarchical directories.
+- Linux FUSE adapter.
+- Command-line interface.
+- Filesystem allocation statistics.
 
 ## Architecture
 
-Ito separates logical blocks from their physical representations. Applications read and write files without knowing how their contents are stored.
-
 ```mermaid
 flowchart TD
-    A[Filesystem API] --> B[Paths and directories]
-    B --> C[Inodes]
-    C --> D[Logical block mappings]
-    D --> E[Adaptive encoding]
-    E --> F[Zero]
-    E --> G[Raw]
-    E --> H[RLE]
-    G --> I[Dedicated blocks]
-    H --> J[Packed pages]
-    I --> K[Physical allocator]
-    J --> K
-    K --> L[Block device]
-    L --> M[Memory]
-    L --> N[Disk image]
+    A[Applications] --> B[FUSE adapter]
+    C[Rust applications] --> D[Filesystem API]
+    B --> D
 
-    A -.-> O[Access observer]
-    O --> P[Access statistics]
-    O --> Q[Locality tracking]
-    P --> R[Temperature classification]
-    R --> S[Cost model]
-    D --> S
-    S --> T[Optimization policy]
-    T --> U[Block relocation]
-    U --> D
-    U --> K
+    D --> E[Directories and inodes]
+    D --> F[Logical block mappings]
+    D --> G[Access observation]
+
+    F --> H[Adaptive storage]
+    H --> I[Zero blocks]
+    H --> J[Packed encoded blocks]
+    H --> K[Raw blocks]
+
+    G --> L[Access history]
+    G --> M[Locality history]
+
+    L --> N[Optimization policy]
+    M --> N
+    N --> O[Cost model]
+    O --> P[Block relocation]
+    P --> H
+
+    E --> Q[Block allocator]
+    J --> Q
+    K --> Q
+
+    Q --> R[Transaction device]
+    R --> S[Redo journal]
+    R --> T[Block device]
+
+    T --> U[Memory]
+    T --> V[Disk image]
 ```
+
+The filesystem core is independent of the operating system.
+The FUSE adapter exposes the core through a conventional mounted
+filesystem interface.
+
+Access observation and optimization are optional. The current FUSE
+adapter uses adaptive storage but does not automatically optimize
+files based on access history.
 
 ## Adaptive storage
 
-Ito uses fixed-size 4 KiB logical blocks. Each block is independently represented using one of three encodings:
+Every logical block is 4096 bytes, but its physical representation
+can vary.
 
-| Encoding | Description |
+| Representation | Description |
 |---|---|
-| Zero | All-zero blocks require no physical data storage. |
-| Raw | Incompressible blocks are stored directly. |
-| RLE | Compressible blocks are encoded and stored in packed physical pages. |
+| Zero | No physical data allocation |
+| Encoded | Run-length encoded data stored in packed pages |
+| Raw | An uncompressed physical block |
 
-Multiple compressed logical blocks belonging to the same file can share a physical page. Physical storage is reclaimed when representations are replaced or files are removed.
-
-Ito also provides an entropy estimator for analyzing block contents. The current encoding selection is based on encoded size.
-
-## Self-organizing storage
-
-The most space-efficient representation is not necessarily the most efficient representation to access.
-
-A frequently accessed compressed block may benefit from being stored uncompressed, while a rarely accessed block may benefit more from reduced storage consumption.
-
-Ito observes logical block accesses and uses this information to evaluate alternative physical representations.
-
-### Access tracking
-
-Access tracking is optional and disabled by default.
-
-When enabled, Ito records:
-
-- Read and write counts.
-- Access frequency and recency.
-- Consecutive accesses between logical blocks.
-
-Tracking uses bounded, caller-provided storage and does not require heap allocation.
-
-Access history is currently maintained in memory and is not persisted across filesystem sessions.
-
-### Temperature classification
-
-Logical blocks are classified according to their observed access patterns.
-
-| Temperature | Description |
-|---|---|
-| Unobserved | No recorded access history. |
-| Cold | Not accessed recently. |
-| Warm | Recently accessed but below the hot threshold. |
-| Hot | Frequently and recently accessed. |
-
-Classification thresholds are configurable.
-
-Recency is measured using a logical access clock instead of wall-clock time.
-
-### Cost model
-
-Ito evaluates alternative representations using a weighted cost model that considers:
-
-- Allocated storage capacity.
-- Estimated future access work.
-- Estimated relocation work.
-
-A representation change is beneficial when its estimated recurring cost reduction exceeds the one-time cost of relocation.
-
-The weights and expected future access counts are configurable. Current defaults are heuristic and have not yet been calibrated against real storage devices.
-
-### Optimization
-
-Optimization is explicitly triggered by the caller.
+Ito evaluates the contents of a block before choosing its
+representation.
 
 ```mermaid
 flowchart TD
-    A[Observed access history] --> B[Classify logical block]
-    B --> C[Estimate current representation]
-    C --> D[Evaluate alternatives]
-    D --> E{Positive net benefit?}
-    E -->|No| F[Keep representation]
-    E -->|Yes| G[Allocate new representation]
-    G --> H[Update logical mapping]
-    H --> I[Reclaim old representation]
+    A[4096-byte logical block] --> B{All zero?}
+    B -->|Yes| C[Zero reference]
+    B -->|No| D[Evaluate RLE encoding]
+    D --> E{Encoding reduces size?}
+    E -->|Yes| F[Packed storage]
+    E -->|No| G[Raw storage]
 ```
 
-Relocation preserves logical block identities, file contents, file sizes and recorded access history.
+Logical block addresses remain independent of physical storage.
+Multiple encoded blocks can occupy a single physical page.
 
-Blocks without access history are left unchanged. Candidates requiring unavailable storage are skipped.
+Incompressible data is stored without compression, avoiding
+unnecessary expansion.
 
-Locality information is collected but is not yet used to guide physical placement. Optimization currently changes representations, not arbitrary physical addresses.
+## Self-organizing storage
 
-## Usage
+The most compact representation is not necessarily the most
+efficient representation to access.
 
-```rust
-use ito::block::BLOCK_SIZE;
-use ito::filesystem::Filesystem;
-use ito::inode::InodeKind;
-use ito::memory::MemoryDevice;
+Ito can observe:
 
-let mut blocks = [[0; BLOCK_SIZE]; 32];
-let mut fs = Filesystem::format(
-    MemoryDevice::new(&mut blocks)
-).unwrap();
+- Read frequency.
+- Write frequency.
+- Access recency.
+- Relationships between consecutively accessed blocks.
 
-let id = fs.create_path("/hello.txt", InodeKind::File).unwrap();
+Access history can be used to classify blocks as cold, warm or hot.
 
-fs.write(id, 0, b"Hello from Ito!").unwrap();
+An optimization policy evaluates alternative representations using
+estimated storage costs, access costs and relocation costs.
 
-let mut output = [0; 64];
-let count = fs.read(id, 0, &mut output).unwrap();
-
-assert_eq!(&output[..count], b"Hello from Ito!");
+```mermaid
+flowchart LR
+    A[Block access] --> B[Access history]
+    B --> C[Temperature classification]
+    C --> D[Representation estimates]
+    D --> E[Cost comparison]
+    E --> F{Beneficial relocation?}
+    F -->|Yes| G[Relocate block]
+    F -->|No| H[Keep representation]
 ```
 
-### Access-driven optimization
+For example, a frequently accessed encoded block may be relocated
+to raw storage when the expected reduction in access cost outweighs
+the additional storage consumption.
 
-```rust
-use ito::block::BLOCK_SIZE;
-use ito::classification::ClassificationPolicy;
-use ito::filesystem::Filesystem;
-use ito::inode::InodeKind;
-use ito::memory::MemoryDevice;
-use ito::optimization::OptimizationPolicy;
-use ito::tracking::{AccessEntry, AccessTracker};
+Optimization is explicit and policy-driven. Ito does not currently
+run a background optimization service.
 
-let mut blocks = [[0; BLOCK_SIZE]; 32];
-let mut entries = [AccessEntry::new(); 16];
+Access history is currently maintained in memory and is not
+persisted across mounts.
 
-let mut fs = Filesystem::format(
-    MemoryDevice::new(&mut blocks)
-)
-.unwrap()
-.with_observer(AccessTracker::new(&mut entries));
+## Persistence and journaling
 
-let id = fs.create_path("/data", InodeKind::File).unwrap();
+Ito supports persistent block devices backed by disk images.
 
-fs.write(id, 0, &[42; BLOCK_SIZE]).unwrap();
+The journaled filesystem uses a bounded, full-block redo journal.
+Transactions stage modified blocks before publishing a commit record.
 
-let mut output = [0; BLOCK_SIZE];
+```mermaid
+sequenceDiagram
+    participant F as Filesystem
+    participant T as Transaction
+    participant J as Journal
+    participant D as Block device
 
-for _ in 0..8 {
-    fs.read(id, 0, &mut output).unwrap();
-}
-
-let report = fs.optimize_file(
-    id,
-    &ClassificationPolicy::default(),
-    &OptimizationPolicy::default(),
-).unwrap();
-
-assert_eq!(report.relocated(), 1);
+    F->>T: Begin transaction
+    F->>T: Stage modified blocks
+    F->>T: Commit
+    T->>J: Write descriptors and payloads
+    T->>D: Flush
+    T->>J: Publish commit record
+    T->>D: Flush
+    T->>D: Apply modified blocks
+    T->>D: Flush
+    T->>J: Clear commit record
+    T->>D: Flush
 ```
 
-### Examples
+If an interruption occurs after a transaction has been committed
+to the journal, recovery can replay its modified blocks.
 
-Basic filesystem operations:
+The journal includes checksums to detect accidental corruption.
+
+The recovery model assumes atomic writes of the journal commit
+record and reliable block-device flush semantics. These assumptions
+are not guaranteed by every physical storage device.
+
+Crash recovery tests simulate interrupted writes and flushes.
+They do not currently model torn sectors, arbitrary hardware
+corruption or partial persistence within a failed flush.
+
+## Getting started
+
+### Requirements
+
+- Rust 1.89 or newer.
+- Linux with FUSE support for mounted filesystem operations.
+- Docker with Compose for the development sandbox.
+
+The filesystem core can be built and tested independently of FUSE.
+
+### Development sandbox
+
+Build the sandbox:
 
 ```sh
-cargo run --example basic
+docker compose -f docker/compose.yaml build
 ```
 
-Inspect adaptive physical representations:
+Start an interactive session:
 
 ```sh
-cargo run --example adaptive
+./scripts/sandbox.sh
 ```
 
-Observe access patterns and optimize physical representations:
+The sandbox provides Rust, FUSE, filesystem utilities and fio.
+
+Loop device access is enabled for comparative filesystem benchmarks.
+The container does not require privileged mode, but it does require
+SYS_ADMIN and access to the relevant devices.
+
+Only run the sandbox in a trusted development environment.
+
+### Build the CLI
+
+Inside the sandbox:
 
 ```sh
-cargo run --example optimization
+cargo build --release --manifest-path tools/fuse/Cargo.toml
 ```
 
-Create and reopen a persistent filesystem image:
+Add the compiled binary to your PATH:
 
 ```sh
-cargo run --features std --example persistent -- ito.img
+export PATH="${CARGO_TARGET_DIR:-$PWD/tools/fuse/target}/release:$PATH"
 ```
 
-## Benchmarks
+### Create a filesystem
 
-All measurements below use an in-memory block device on an Apple M4 Pro.
-
-The v0.3.0 baseline was collected using Rust 1.89.0 on Darwin 25.6.0, with ten independent benchmark runs and two warm-up runs. Each independent run reports the median of ten internal iterations.
-
-### Storage efficiency
-
-Each workload contains 256 logical blocks, equivalent to 1 MiB of data.
-
-| Workload | Physical size | Savings | Write MiB/s | Read MiB/s |
-|---|---:|---:|---:|---:|
-| Zero | 0 KiB | 100.00% | 909.25 | 23803.75 |
-| Repeated | 20 KiB | 98.05% | 193.49 | 3568.14 |
-| Runs | 72 KiB | 92.97% | 121.41 | 1856.59 |
-| Mixed | 280 KiB | 72.66% | 390.96 | 3725.12 |
-| Random | 1024 KiB | 0.00% | 906.71 | 6223.27 |
-
-The mixed workload consists of equal proportions of zero-filled, repeated-byte, long-run and pseudorandom blocks.
-
-Storage figures include packed page overhead but exclude inode and filesystem metadata. Throughput measures logical data processed in memory, not disk performance.
-
-The zero-read workload exhibited higher measurement variance than the other workloads and should be interpreted with additional caution.
-
-Run the storage benchmarks:
+Create a 64 MiB disk image:
 
 ```sh
-cargo bench --features std --bench storage
+ito format disk.img 64
 ```
 
-### Adaptive optimization
+Inspect its geometry:
 
-The optimization benchmark compares three configurations using identical compressible file contents:
+```sh
+ito info disk.img
+```
 
-| Configuration | Description |
+Inspect its allocation statistics:
+
+```sh
+ito stats disk.img
+```
+
+### Mount a filesystem
+
+```sh
+mkdir -p mount
+ito mount disk.img mount &
+ITO_PID=$!
+```
+
+Wait for the mount to become available:
+
+```sh
+until mountpoint -q mount; do
+    kill -0 "$ITO_PID" || exit 1
+    sleep 0.1
+done
+```
+
+Use it like a conventional filesystem:
+
+```sh
+echo "Hello, Ito!" > mount/hello.txt
+
+mkdir mount/documents
+
+mv mount/hello.txt mount/documents/hello.txt
+
+cat mount/documents/hello.txt
+```
+
+Unmount it:
+
+```sh
+fusermount3 -u mount
+wait "$ITO_PID"
+```
+
+The contents remain available when the image is mounted again.
+
+Do not open the same disk image through multiple filesystem
+instances simultaneously. Exclusive image locking is not yet
+implemented.
+
+In particular, run `ito info` and `ito stats` only when the image
+is unmounted.
+
+## Command-line interface
+
+| Command | Description |
 |---|---|
-| Raw | All logical blocks are stored uncompressed. |
-| Adaptive | Representations are selected according to encoded size. |
-| Optimized | Representations are adjusted according to observed access patterns. |
+| `ito format <image> <size-mib>` | Create a journaled filesystem image |
+| `ito info <image>` | Display filesystem geometry |
+| `ito stats <image>` | Display allocation statistics |
+| `ito mount <image> <mountpoint>` | Mount a filesystem |
+| `ito help` | Display available commands |
 
-The workload contains 128 logical blocks, equivalent to 512 KiB of data. Every fourth logical block belongs to the hot working set.
+## Testing
 
-Each configuration receives the same training accesses before subsequent hot-block reads are measured.
-
-| Metric | Raw | Adaptive | Optimized |
-|---|---:|---:|---:|
-| Raw logical blocks | 128 | 0 | 32 |
-| Compressed logical blocks | 0 | 128 | 96 |
-| Physical data size | 512 KiB | 12 KiB | 140 KiB |
-| Storage savings | 0.00% | 97.66% | 72.66% |
-| Read throughput (MiB/s) | 103.94 | 52.83 | 58.84 |
-| Optimization duration | — | — | 2.75 ms |
-| Relocated blocks | — | — | 32 |
-
-Access-driven optimization improves hot-block read throughput by approximately 11.4% compared with adaptive storage while retaining 72.66% storage savings compared with raw storage.
-
-Using the median throughput and optimization duration, the estimated break-even point is approximately 365 subsequent hot-block reads.
-
-The optimized configuration remains slower than fully raw storage. Reference validation, compression overhead and physical representation management are potential areas for further investigation.
-
-These results demonstrate the feasibility of access-driven representation optimization, not optimal performance.
-
-Measurements do not account for physical storage latency, operating system caching, device wear or durable metadata synchronization.
-
-Run the optimization benchmarks:
-
-```sh
-cargo bench --features std --bench optimization
-```
-
-### Benchmark reliability
-
-Ito includes a standalone, dependency-free Rust benchmark runner for collecting repeatable measurements and detecting performance regressions.
-
-The runner:
-
-- Executes benchmarks in independent processes.
-- Excludes configurable warm-up runs.
-- Reports median, minimum, maximum and standard deviation.
-- Reports the coefficient of variation.
-- Records Git commit, CPU, OS and compiler metadata.
-- Saves machine-readable TSV results.
-- Compares measurements against saved baselines.
-- Adjusts regression thresholds according to observed variance.
-
-Run all benchmarks:
-
-```sh
-./scripts/benchmark.sh --runs 10 --warmups 2
-```
-
-Save a new baseline:
-
-```sh
-./scripts/benchmark.sh \
-    --runs 10 \
-    --warmups 2 \
-    --save baseline
-```
-
-Compare against the v0.3.0 baseline:
-
-```sh
-./scripts/benchmark.sh \
-    --runs 10 \
-    --warmups 2 \
-    --baseline v0.3.0
-```
-
-Baseline comparisons require matching CPU, OS and compiler metadata.
-
-The minimum regression threshold defaults to 5% and can be configured:
-
-```sh
-./scripts/benchmark.sh \
-    --runs 10 \
-    --baseline baseline \
-    --threshold 2
-```
-
-The effective threshold is the greater of the configured minimum and three times the combined coefficient of variation of the baseline and current measurements.
-
-This is a heuristic for detecting performance changes, not a formal statistical significance test. High-variance measurements may produce overly permissive thresholds.
-
-| Exit code | Description |
-|---|---|
-| 0 | No regressions detected. |
-| 1 | Regression detected. |
-| 2 | Execution or configuration error. |
-
-The v0.3.0 baseline was verified using a second independent set of ten runs. All 17 measured metrics remained within their calculated thresholds.
-
-Historical results are available in [`benches/results/`](benches/results/).
-
-These are synthetic workloads intended to establish reproducible baselines, not a comparison with existing filesystems.
-
-## Roadmap
-
-### v0.1.0 — Filesystem foundation
-
-- [x] Block device abstraction
-- [x] In-memory and file-backed devices
-- [x] Persistent metadata
-- [x] Block allocation and reclamation
-- [x] Files and directories
-- [x] Sparse files
-- [x] Path resolution
-
-### v0.2.0 — Adaptive storage
-
-- [x] Block encoding abstraction
-- [x] Entropy estimation
-- [x] Lossless compression
-- [x] Adaptive encoding selection
-- [x] Compact physical block mappings
-- [x] Packed physical storage
-- [x] Storage efficiency benchmarks
-
-### v0.3.0 — Self-organizing storage
-
-- [x] Block access statistics
-- [x] Bounded access tracking
-- [x] Optional access observers
-- [x] Hot and cold data classification
-- [x] Locality tracking
-- [x] Storage cost model
-- [x] Block representation relocation
-- [x] Adaptive optimization
-- [x] Optimization benchmarks
-- [x] Benchmark reliability and regression detection
-
-### v0.4.0 — Filesystem integration
-
-- [ ] Transactional metadata updates
-- [ ] Crash recovery
-- [ ] Fault injection testing
-- [ ] FUSE adapter
-- [ ] Command-line tools
-- [ ] Comparative workload benchmarks
-
-### Future work
-
-- [ ] Locality-driven physical placement
-- [ ] Packed-page compaction
-- [ ] Persistent access history
-- [ ] Reference validation optimization
-- [ ] Cost model calibration
-- [ ] Robust benchmark variance estimation
-
-## Development
+Run the core checks:
 
 ```sh
 ./scripts/check.sh
 ```
 
-Check compatibility with a bare-metal target:
+This includes formatting, Clippy, tests and a bare-metal
+`no_std` compilation check.
+
+Run the FUSE adapter tests:
 
 ```sh
-cargo check --target thumbv7em-none-eabihf
+cargo test --manifest-path tools/fuse/Cargo.toml
 ```
 
-Check the standalone benchmark runner:
+Run the mounted filesystem integration suite:
 
 ```sh
-cargo fmt --manifest-path tools/benchmark/Cargo.toml -- --check
-
-cargo clippy \
-    --manifest-path tools/benchmark/Cargo.toml \
-    --all-targets -- -D warnings
-
-cargo test --manifest-path tools/benchmark/Cargo.toml
+./scripts/sandbox.sh ./scripts/integration.sh
 ```
 
-## Status
+The integration suite covers 21 checks, including:
 
-Experimental. Not suitable for storing important data.
+- File creation, reading and writing.
+- Overwriting and appending.
+- Truncation and sparse files.
+- Random and compressible data.
+- Nested directories.
+- File renaming and moving.
+- File and directory removal.
+- Safe inode identity reuse.
+- Persistence across mounts.
+- Physical block reclamation.
 
-Adaptive storage and access-driven representation optimization are implemented.
+The v0.4.0 integration run completed all 21 checks successfully.
 
-Optimization is currently explicit, uses heuristic cost estimates and does not provide transactional crash consistency.
+## Benchmarks
 
-Files are currently limited to approximately 2 MiB. Crash recovery, transactional metadata updates and compatibility between experimental on-disk format versions are not guaranteed.
+Ito provides two complementary benchmark suites:
+
+- Core benchmarks that isolate storage and optimization behavior.
+- Mounted filesystem benchmarks that measure end-to-end behavior.
+
+### Core benchmarks
+
+```sh
+cargo bench --features std
+```
+
+The core benchmarks use an in-memory block device to isolate
+filesystem implementation costs from physical storage latency.
+
+The benchmark runner also supports baseline comparisons and
+regression detection:
+
+```sh
+./scripts/benchmark.sh
+```
+
+### Adaptive storage
+
+The following measurements are from the v0.2.0 core benchmark
+using 256 logical blocks (1 MiB).
+
+| Workload | Physical data blocks | Storage savings |
+|---|---:|---:|
+| Zero | 0 | 100.00% |
+| Repeated bytes | 5 | 98.05% |
+| Runs | 18 | 92.97% |
+| Mixed | 70 | 72.66% |
+| Random | 256 | 0.00% |
+
+These measurements count physical data blocks, excluding
+filesystem metadata.
+
+### Self-organizing storage
+
+The v0.3.0 optimization benchmark evaluates three storage
+strategies using a synthetic hot-block access pattern.
+
+| Strategy | Read throughput | Physical data storage |
+|---|---:|---:|
+| Adaptive | 52.83 MiB/s | 12 KiB |
+| Optimized | 58.84 MiB/s | 140 KiB |
+| Raw | 103.94 MiB/s | 512 KiB |
+
+Optimization took approximately 2.75 ms.
+
+The optimized representation improved read throughput by
+approximately 11.4% over the adaptive representation while
+using approximately 72.7% less physical data storage than the
+fully raw representation.
+
+These results demonstrate the trade-off between storage
+consumption and access performance.
+
+### Mounted filesystem comparison
+
+Run the comparative benchmark:
+
+```sh
+./scripts/sandbox.sh ./scripts/compare.sh
+```
+
+The v0.4.0 benchmark compares Ito against ext4 and Btrfs with
+Zstandard compression enabled.
+
+Environment:
+
+| Parameter | Value |
+|---|---|
+| Architecture | AArch64 |
+| Kernel | Linux 6.10.14-linuxkit |
+| Environment | Docker Desktop |
+| fio version | 3.33 |
+| File size | 1 MiB |
+| I/O size | 4 KiB |
+| I/O engine | Synchronous |
+| Queue depth | 1 |
+| Workers | 1 |
+| Runs | 5 |
+| Write synchronization | fsync after each write |
+| Ito image size | 64 MiB |
+| ext4 image size | 64 MiB |
+| Btrfs image size | 256 MiB |
+
+#### I/O throughput
+
+Median throughput across five runs, in MiB/s.
+
+| Workload | Ito | ext4 | Btrfs |
+|---|---:|---:|---:|
+| Sequential read | 250.00 | 1000.00 | 500.00 |
+| Sequential write | 1.76 | 4.48 | 1.17 |
+| Random read | 12.50 | 71.43 | 50.00 |
+| Random write | 1.81 | 4.00 | 2.72 |
+
+#### I/O operations per second
+
+| Workload | Ito | ext4 | Btrfs |
+|---|---:|---:|---:|
+| Sequential read | 64000 | 256000 | 128000 |
+| Sequential write | 451 | 1147 | 300 |
+| Random read | 3200 | 18285 | 12800 |
+| Random write | 463 | 1024 | 695 |
+
+#### Storage consumption
+
+Incremental filesystem allocation for a 1 MiB logical file,
+in KiB.
+
+| Workload | Ito | ext4 | Btrfs |
+|---|---:|---:|---:|
+| Zero-filled | 8 | 1024 | 32 |
+| Repeated bytes | 28 | 1024 | 32 |
+| Random bytes | 1032 | 1024 | 1024 |
+| Sparse | 8 | 0 | 0 |
+
+Compared with ext4, Ito reported:
+
+- 99.22% lower allocation for zero-filled files.
+- 97.27% lower allocation for repeated bytes.
+- 0.78% higher allocation for random bytes.
+
+#### Small-file operations
+
+Elapsed time for operations on 256 small files, in milliseconds.
+
+| Operation | Ito | ext4 | Btrfs |
+|---|---:|---:|---:|
+| Create | 1520 | 46 | 44 |
+| Read | 327 | 107 | 205 |
+| Delete | 889 | 98 | 141 |
+
+#### Interpretation
+
+Ito demonstrates substantial storage savings on highly
+compressible data while retaining a small incremental
+allocation overhead for incompressible data.
+
+Random access and metadata operations remain important
+optimization opportunities.
+
+These measurements are an initial development baseline,
+not a definitive filesystem performance ranking.
+
+Important qualifications:
+
+- Ito runs in userspace through FUSE, while ext4 and Btrfs
+  run in the Linux kernel.
+- All measurements include virtualization overhead.
+- Sequential reads are heavily influenced by caching and
+  short measurement durations.
+- Write synchronization is requested after each fio write,
+  but internal journaling and durability mechanisms differ.
+- Small-file measurements include shell and process overhead.
+- Small-file workloads synchronize at batch boundaries,
+  while Ito commits individual mutations.
+- Storage accounting differs between filesystems.
+- Incremental allocation does not include the full cost of
+  reserved filesystem metadata and journal space.
+- Reported allocation is not equivalent to physical SSD usage.
+- The mounted Ito benchmark does not enable access-driven
+  optimization.
+
+## Project structure
+
+| Path | Responsibility |
+|---|---|
+| `src/` | Filesystem core |
+| `src/filesystem/` | High-level filesystem operations |
+| `src/optimization/` | Representation optimization |
+| `benches/` | Core performance benchmarks |
+| `tests/` | Integration and crash recovery tests |
+| `examples/` | Core API examples |
+| `tools/benchmark/` | Benchmark runner |
+| `tools/fuse/` | FUSE adapter and CLI |
+| `scripts/` | Development and benchmark scripts |
+| `docker/` | Linux development environment |
+
+## Current limitations
+
+Ito is an experimental filesystem.
+
+- Maximum file size is 2,088,960 bytes (approximately 1.99 MiB).
+- File block mappings are stored directly in inodes.
+- Directory lookups use linear searches.
+- Transactions have bounded staging capacity.
+- Large mutations may exceed journal capacity.
+- Packed pages are not automatically compacted.
+- Access history is not persisted.
+- Access-driven optimization is not integrated into the
+  mounted filesystem.
+- Physical placement does not yet adapt to observed locality.
+- File permissions, ownership and timestamps are not fully
+  persisted.
+- Hard links and symbolic links are not supported.
+- Removing open files is not supported.
+- Rename-overwrite semantics are not supported.
+- Moving directories between parents is not supported.
+- Exclusive disk image locking is not implemented.
+- Full POSIX compatibility is not provided.
+- Migration between on-disk format versions is not supported.
+
+Use disposable disk images and keep independent copies of
+important data.
+
+## Roadmap
+
+### v0.1.0 — Filesystem foundation
+
+- [x] Block device abstraction.
+- [x] Memory-backed block device.
+- [x] Superblock.
+- [x] Block allocator.
+- [x] Inodes.
+- [x] File operations.
+- [x] Persistent block device.
+- [x] Directory operations.
+- [x] Path resolution.
+
+### v0.2.0 — Adaptive storage
+
+- [x] Block encoding.
+- [x] Entropy estimation.
+- [x] Zero-block elimination.
+- [x] Run-length encoding.
+- [x] Packed physical pages.
+- [x] Adaptive representation selection.
+- [x] Storage benchmarks.
+
+### v0.3.0 — Self-organizing storage
+
+- [x] Access observation.
+- [x] Access frequency and recency tracking.
+- [x] Temperature classification.
+- [x] Locality tracking.
+- [x] Cost model.
+- [x] Block relocation.
+- [x] Representation optimization.
+- [x] Optimization benchmarks.
+- [x] Benchmark regression tooling.
+
+### v0.4.0 — Mountable filesystem
+
+- [x] Journal design.
+- [x] Journal layout and checksums.
+- [x] Redo journal.
+- [x] Transactional block device.
+- [x] Journaled filesystem format.
+- [x] Transactional access observation.
+- [x] Recovery API.
+- [x] Crash recovery tests.
+- [x] File resizing.
+- [x] File renaming and moving.
+- [x] Filesystem statistics.
+- [x] Linux development sandbox.
+- [x] FUSE adapter.
+- [x] Command-line interface.
+- [x] Safe FUSE inode identities.
+- [x] Mounted filesystem integration tests.
+- [x] Comparative filesystem benchmarks.
+
+### v0.4.x — Consolidation
+
+- [ ] Review module boundaries and public APIs.
+- [ ] Remove unnecessary abstractions and duplication.
+- [ ] Simplify filesystem validation.
+- [ ] Review transaction boundaries.
+- [ ] Introduce exclusive image locking.
+- [ ] Profile read, write and metadata operations.
+- [ ] Reduce redundant block-device operations.
+- [ ] Improve benchmark reproducibility.
+- [ ] Preserve correctness and no_std compatibility.
+
+### v0.5.0 — Scalable file mappings
+
+- [ ] Remove the current inode mapping size limitation.
+- [ ] Support larger files.
+- [ ] Introduce scalable block mapping structures.
+- [ ] Improve large-file transaction handling.
+- [ ] Benchmark large-file workloads.
+
+### v0.6.0 — Locality-aware storage
+
+- [ ] Locality-aware physical placement.
+- [ ] Packed-page compaction.
+- [ ] Fragmentation measurement.
+- [ ] Improved relocation policies.
+- [ ] Persistent access history.
+- [ ] Integration of optimization into mounted filesystems.
+
+## Philosophy
+
+Storage efficiency and access efficiency are different objectives.
+
+Ito explores how a filesystem can balance them by treating the
+physical representation of data as a decision that can change
+over time.
+
+The goal is to investigate these trade-offs while keeping the
+implementation small, understandable and measurable.
 
 ## License
 
-MIT.
+MIT
