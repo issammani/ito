@@ -1,0 +1,15 @@
+[package]
+name = "ito-fuse"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ito = { path = "../..", features = ["std"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "0.15.1", default-features = false, features = ["abi-7-31", "libfuse"] }
