@@ -14,7 +14,10 @@ mod lifecycle;
 mod observer;
 mod path;
 mod physical;
+mod relocation;
 mod storage;
+
+pub use relocation::RelocationTarget;
 
 /// An Ito filesystem backed by a block device.
 ///
