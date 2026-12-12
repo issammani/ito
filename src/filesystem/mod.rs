@@ -10,6 +10,7 @@ pub use crate::error::FilesystemError;
 
 mod directory;
 mod io;
+mod journaled;
 mod lifecycle;
 mod observer;
 mod optimization;
@@ -18,6 +19,7 @@ mod physical;
 mod relocation;
 mod storage;
 
+pub use journaled::{JournaledError, JournaledFilesystem};
 pub use relocation::RelocationTarget;
 
 /// An Ito filesystem backed by a block device.
@@ -37,7 +39,9 @@ impl<D: BlockDevice, T: AccessObserver> Filesystem<D, T> {
         self.root
     }
 
-    /// Returns the total number of physical blocks.
+    /// Returns the number of filesystem-visible physical blocks.
+    ///
+    /// Excludes the journal region on journaled filesystems.
     pub fn block_count(&self) -> u64 {
         self.superblock.block_count()
     }

@@ -3,11 +3,12 @@
 pub use crate::error::SuperblockError;
 
 use crate::block::{BLOCK_SIZE, Block, BlockDevice, BlockId};
+use crate::volume::Volume;
 
 /// Signature identifying an Ito filesystem.
 const MAGIC: [u8; 8] = *b"ITOFS\0\0\0";
 
-/// Current on-disk format version.
+/// Legacy non-journaled on-disk format version.
 const VERSION: u32 = 3;
 
 /// Location of the superblock.
@@ -23,6 +24,13 @@ impl Superblock {
     /// Returns the total number of blocks in the filesystem.
     pub fn block_count(&self) -> u64 {
         self.block_count
+    }
+
+    /// Derives filesystem-visible geometry from a journaled volume.
+    pub(crate) const fn from_volume(volume: Volume) -> Self {
+        Self {
+            block_count: volume.filesystem_block_count(),
+        }
     }
 
     /// Initializes a device with an Ito superblock.
