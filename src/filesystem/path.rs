@@ -10,12 +10,11 @@ use super::Filesystem;
 impl<D: BlockDevice> Filesystem<D> {
     /// Resolves an absolute path to an inode.
     ///
+    /// All components are validated before traversal begins.
     /// Repeated separators and current-directory components
-    /// are supported. Parent-directory components are not.
+    /// are supported. Parent-directory components are rejected.
     pub fn resolve(&mut self, path: &str) -> Result<InodeId, FilesystemError<D::Error>> {
-        if !path.starts_with('/') {
-            return Err(FilesystemError::InvalidName);
-        }
+        Self::validate_path(path)?;
 
         let mut id = self.root();
 
@@ -25,11 +24,17 @@ impl<D: BlockDevice> Filesystem<D> {
                 continue;
             }
 
-            if !DirectoryEntry::valid_name(component) {
-                return Err(FilesystemError::InvalidName);
+            let next = self.lookup(id, component)?;
+
+            // Reject references to the root or current directory.
+            if next == self.root() || next == id {
+                return Err(FilesystemError::InvalidDirectory);
             }
 
-            id = self.lookup(id, component)?;
+            // Ensure the target references a readable, allocated inode.
+            self.inode(next)?;
+
+            id = next;
         }
 
         if path.ends_with('/') {
@@ -45,6 +50,8 @@ impl<D: BlockDevice> Filesystem<D> {
         path: &str,
         kind: InodeKind,
     ) -> Result<InodeId, FilesystemError<D::Error>> {
+        Self::validate_path(path)?;
+
         if path.ends_with('/') && kind != InodeKind::Directory {
             return Err(FilesystemError::NotADirectory);
         }
@@ -56,7 +63,12 @@ impl<D: BlockDevice> Filesystem<D> {
 
     /// Removes a file or empty directory at an absolute path.
     pub fn remove_path(&mut self, path: &str) -> Result<(), FilesystemError<D::Error>> {
-        if path.starts_with('/') && path.trim_matches('/').is_empty() {
+        Self::validate_path(path)?;
+
+        if path
+            .split('/')
+            .all(|component| component.is_empty() || component == ".")
+        {
             return Err(FilesystemError::RemoveRoot);
         }
 
@@ -70,15 +82,35 @@ impl<D: BlockDevice> Filesystem<D> {
         self.remove_entry(parent, name)
     }
 
-    /// Resolves the parent directory and final path component.
-    fn resolve_parent<'a>(
-        &mut self,
-        path: &'a str,
-    ) -> Result<(InodeId, &'a str), FilesystemError<D::Error>> {
+    /// Validates every path component before accessing storage.
+    ///
+    /// Paths are interpreted literally without decoding or
+    /// normalization of parent-directory components.
+    fn validate_path(path: &str) -> Result<(), FilesystemError<D::Error>> {
         if !path.starts_with('/') {
             return Err(FilesystemError::InvalidName);
         }
 
+        for component in path.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+
+            if !DirectoryEntry::valid_name(component) {
+                return Err(FilesystemError::InvalidName);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Resolves the parent directory and final path component.
+    ///
+    /// The caller must validate the complete path first.
+    fn resolve_parent<'a>(
+        &mut self,
+        path: &'a str,
+    ) -> Result<(InodeId, &'a str), FilesystemError<D::Error>> {
         let path = path.trim_end_matches('/');
 
         let (parent, name) = path.rsplit_once('/').ok_or(FilesystemError::InvalidName)?;
@@ -112,6 +144,7 @@ impl<D: BlockDevice> Filesystem<D> {
 mod tests {
     use super::*;
     use crate::block::BLOCK_SIZE;
+    use crate::directory::MAX_NAME_LENGTH;
     use crate::memory::MemoryDevice;
 
     #[test]
@@ -241,5 +274,108 @@ mod tests {
             Err(FilesystemError::NotADirectory)
         );
         assert_eq!(fs.resolve("/file"), Ok(id));
+    }
+
+    #[test]
+    fn rejects_parent_directory_traversal() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        fs.create_path("/docs", InodeKind::Directory).unwrap();
+        let secret = fs.create_path("/secret", InodeKind::File).unwrap();
+
+        for path in [
+            "/../secret",
+            "/../../secret",
+            "/docs/../secret",
+            "/docs//..//secret",
+            "/docs/./../secret",
+            "/missing/../secret",
+            "/secret/..",
+        ] {
+            assert_eq!(fs.resolve(path), Err(FilesystemError::InvalidName));
+            assert_eq!(
+                fs.create_path(path, InodeKind::File),
+                Err(FilesystemError::InvalidName)
+            );
+            assert_eq!(fs.remove_path(path), Err(FilesystemError::InvalidName));
+        }
+
+        assert_eq!(fs.resolve("/secret"), Ok(secret));
+        assert_eq!(fs.entry_count(fs.root()), Ok(2));
+    }
+
+    #[test]
+    fn validates_entire_path_before_lookup() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        for path in ["/missing/..", "/missing/a\0b"] {
+            assert_eq!(fs.resolve(path), Err(FilesystemError::InvalidName));
+            assert_eq!(
+                fs.create_path(path, InodeKind::File),
+                Err(FilesystemError::InvalidName)
+            );
+            assert_eq!(fs.remove_path(path), Err(FilesystemError::InvalidName));
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_components() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        let mut bytes = [b'a'; MAX_NAME_LENGTH + 2];
+        bytes[0] = b'/';
+
+        let path = core::str::from_utf8(&bytes).unwrap();
+
+        assert_eq!(fs.resolve(path), Err(FilesystemError::InvalidName));
+        assert_eq!(
+            fs.create_path(path, InodeKind::File),
+            Err(FilesystemError::InvalidName)
+        );
+        assert_eq!(fs.remove_path(path), Err(FilesystemError::InvalidName));
+        assert_eq!(fs.entry_count(fs.root()), Ok(0));
+    }
+
+    #[test]
+    fn treats_encoded_components_literally() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        for path in ["/%2e%2e", "/%2f", "/%00", "/%252e%252e"] {
+            let id = fs.create_path(path, InodeKind::File).unwrap();
+
+            assert_eq!(fs.resolve(path), Ok(id));
+
+            fs.remove_path(path).unwrap();
+        }
+
+        assert_eq!(fs.entry_count(fs.root()), Ok(0));
+    }
+
+    #[test]
+    fn protects_equivalent_root_paths() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        for path in ["/.", "/./", "//.//", "/././"] {
+            assert_eq!(fs.resolve(path), Ok(fs.root()));
+            assert_eq!(fs.remove_path(path), Err(FilesystemError::RemoveRoot));
+        }
+    }
+
+    #[test]
+    fn rejects_dangling_directory_reference() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        let id = fs.create_path("/file", InodeKind::File).unwrap();
+
+        // Simulate an inconsistent directory reference.
+        fs.remove(id).unwrap();
+
+        assert_eq!(fs.resolve("/file"), Err(FilesystemError::NotFound));
     }
 }
