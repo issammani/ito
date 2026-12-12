@@ -4,6 +4,12 @@ use core::fmt;
 
 use crate::block::Block;
 
+mod raw;
+mod zero;
+
+pub use raw::Raw;
+pub use zero::Zero;
+
 /// Identifies the physical representation of a logical block.
 ///
 /// Encoding identifiers are stable and must not be reassigned.
