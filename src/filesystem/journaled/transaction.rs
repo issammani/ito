@@ -2,41 +2,74 @@
 
 use crate::block::BlockDevice;
 use crate::error::FilesystemError;
-use crate::observer::NoTracking;
-use crate::transaction::{TransactionDevice, TransactionError};
+use crate::observer::{AccessObserver, NoTracking, TransactionObserver};
+use crate::transaction::{TransactionDevice, TransactionError, TransactionState};
 
 use super::super::Filesystem;
 
 impl<'a, D: BlockDevice> Filesystem<TransactionDevice<'a, D>, NoTracking> {
-    /// Executes a collection of filesystem operations atomically.
-    ///
-    /// Successful operations are committed together. If the operation
-    /// returns an error, all staged physical writes are discarded.
-    ///
-    /// A failed commit may require journal recovery.
+    /// Executes filesystem operations atomically.
     pub fn transaction<R>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<R, FilesystemError<TransactionError<D::Error>>>,
     ) -> Result<R, FilesystemError<TransactionError<D::Error>>> {
-        self.device.begin().map_err(FilesystemError::Device)?;
+        execute(self, operation)
+    }
+}
 
-        match operation(self) {
-            Ok(result) => {
-                if self.device.state() == crate::transaction::TransactionState::Failed {
-                    self.device.abort().map_err(FilesystemError::Device)?;
+impl<'a, D: BlockDevice, T: AccessObserver>
+    Filesystem<TransactionDevice<'a, D>, TransactionObserver<'_, T>>
+{
+    /// Executes filesystem operations and publishes committed observations.
+    pub fn transaction<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<R, FilesystemError<TransactionError<D::Error>>>,
+    ) -> Result<R, FilesystemError<TransactionError<D::Error>>> {
+        execute(self, operation)
+    }
+}
 
-                    return Err(FilesystemError::Device(TransactionError::Aborted));
+fn execute<'a, D: BlockDevice, T: AccessObserver, R>(
+    fs: &mut Filesystem<TransactionDevice<'a, D>, T>,
+    operation: impl FnOnce(
+        &mut Filesystem<TransactionDevice<'a, D>, T>,
+    ) -> Result<R, FilesystemError<TransactionError<D::Error>>>,
+) -> Result<R, FilesystemError<TransactionError<D::Error>>> {
+    fs.device.begin().map_err(FilesystemError::Device)?;
+    fs.observer.begin_transaction();
+
+    match operation(fs) {
+        Ok(value) => {
+            if fs.device.state() == TransactionState::Failed {
+                fs.observer.abort_transaction();
+                fs.device.abort().map_err(FilesystemError::Device)?;
+
+                return Err(FilesystemError::Device(TransactionError::Aborted));
+            }
+
+            if !fs.observer.transaction_valid() {
+                fs.observer.abort_transaction();
+                fs.device.abort().map_err(FilesystemError::Device)?;
+
+                return Err(FilesystemError::Device(TransactionError::CapacityExceeded));
+            }
+
+            match fs.device.commit() {
+                Ok(()) => {
+                    fs.observer.commit_transaction();
+                    Ok(value)
                 }
-
-                self.device.commit().map_err(FilesystemError::Device)?;
-
-                Ok(result)
+                Err(error) => {
+                    fs.observer.abort_transaction();
+                    Err(FilesystemError::Device(error))
+                }
             }
-            Err(error) => {
-                self.device.abort().map_err(FilesystemError::Device)?;
+        }
+        Err(error) => {
+            fs.observer.abort_transaction();
+            fs.device.abort().map_err(FilesystemError::Device)?;
 
-                Err(error)
-            }
+            Err(error)
         }
     }
 }
@@ -47,7 +80,8 @@ mod tests {
     use crate::block::{BLOCK_SIZE, Block};
     use crate::inode::InodeKind;
     use crate::memory::MemoryDevice;
-    use crate::transaction::{StagedBlock, TransactionState};
+    use crate::tracking::{AccessEntry, AccessTracker, BlockKey};
+    use crate::transaction::StagedBlock;
 
     const DEVICE_BLOCKS: usize = 32;
     const CAPACITY: usize = 8;
@@ -240,5 +274,84 @@ mod tests {
         fs.read(id, 0, &mut output).unwrap();
 
         assert_eq!(&output, b"persistent");
+    }
+
+    #[test]
+    fn committed_write_updates_access_history() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+        let mut entries = [AccessEntry::new(); 4];
+        let mut observations = [None; 8];
+
+        let observer =
+            TransactionObserver::new(AccessTracker::new(&mut entries), &mut observations);
+
+        let mut fs = setup(&mut blocks, &mut slots).with_observer(observer);
+
+        let id = fs
+            .transaction(|fs| {
+                let id = fs.create(InodeKind::File)?;
+                fs.write(id, 0, b"hello")?;
+
+                Ok(id)
+            })
+            .unwrap();
+
+        let stats = fs.observer().inner().get(BlockKey::new(id, 0)).unwrap();
+
+        assert_eq!(stats.writes(), 1);
+    }
+
+    #[test]
+    fn aborted_write_does_not_update_history() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+        let mut entries = [AccessEntry::new(); 4];
+        let mut observations = [None; 8];
+
+        let observer =
+            TransactionObserver::new(AccessTracker::new(&mut entries), &mut observations);
+
+        let mut fs = setup(&mut blocks, &mut slots).with_observer(observer);
+
+        let id = fs.transaction(|fs| fs.create(InodeKind::File)).unwrap();
+
+        let result: Result<(), _> = fs.transaction(|fs| {
+            fs.write(id, 0, b"hello")?;
+
+            Err(FilesystemError::InvalidName)
+        });
+
+        assert!(result.is_err());
+        assert!(fs.observer().inner().is_empty());
+        assert_eq!(fs.inode(id).unwrap().size(), 0);
+    }
+
+    #[test]
+    fn observation_overflow_aborts_physical_changes() {
+        let mut blocks = [[0; BLOCK_SIZE]; DEVICE_BLOCKS];
+        let mut slots = [const { StagedBlock::new() }; CAPACITY];
+        let mut entries = [AccessEntry::new(); 4];
+        let mut observations = [None; 1];
+
+        let observer =
+            TransactionObserver::new(AccessTracker::new(&mut entries), &mut observations);
+
+        let mut fs = setup(&mut blocks, &mut slots).with_observer(observer);
+
+        let result = fs.transaction(|fs| {
+            let id = fs.create(InodeKind::File)?;
+            fs.write(id, 0, b"hello")?;
+
+            Ok(id)
+        });
+
+        assert!(matches!(
+            result,
+            Err(FilesystemError::Device(TransactionError::CapacityExceeded))
+        ));
+
+        assert!(fs.observer().inner().is_empty());
+        assert_eq!(fs.device.state(), TransactionState::Idle);
     }
 }
