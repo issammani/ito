@@ -57,6 +57,7 @@ impl<D: BlockDevice> Filesystem<D> {
 mod tests {
     use super::*;
     use crate::block::BLOCK_SIZE;
+    use crate::encoding::Encoding;
     use crate::error::AllocatorError;
     use crate::inode::MAX_FILE_SIZE;
     use crate::memory::MemoryDevice;
@@ -181,14 +182,17 @@ mod tests {
         assert_eq!(fs.write(root, 0, b"x"), Err(FilesystemError::NotAFile));
         assert_eq!(fs.read(root, 0, &mut [0]), Err(FilesystemError::NotAFile));
         assert_eq!(fs.write(0, 0, b"x"), Err(FilesystemError::NotFound));
+
         assert_eq!(
             fs.write(id, MAX_FILE_SIZE, b"x"),
             Err(FilesystemError::FileTooLarge)
         );
+
         assert_eq!(
             fs.write(id, u64::MAX, b"x"),
             Err(FilesystemError::FileTooLarge)
         );
+
         assert_eq!(fs.inode(id).unwrap().size(), 0);
     }
 
@@ -225,14 +229,16 @@ mod tests {
         let id = fs.create(InodeKind::File).unwrap();
         let mut output = [0; BLOCK_SIZE];
 
+        let input: [u8; BLOCK_SIZE + 1] = core::array::from_fn(|index| (index % 255 + 1) as u8);
+
         assert_eq!(
-            fs.write(id, 0, &[42; BLOCK_SIZE + 1]),
+            fs.write(id, 0, &input),
             Err(FilesystemError::Allocator(AllocatorError::OutOfSpace))
         );
 
         assert_eq!(fs.inode(id).unwrap().size(), BLOCK_SIZE as u64);
         assert_eq!(fs.read(id, 0, &mut output).unwrap(), BLOCK_SIZE);
-        assert_eq!(output, [42; BLOCK_SIZE]);
+        assert_eq!(&output, &input[..BLOCK_SIZE]);
     }
 
     #[test]
@@ -268,5 +274,187 @@ mod tests {
         fs.read(id, 0, &mut output).unwrap();
 
         assert_eq!(output, [0, 0, 0, b'x']);
+    }
+
+    #[test]
+    fn writes_zero_blocks_without_physical_storage() {
+        let mut blocks = [[0; BLOCK_SIZE]; 4];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        fs.write(id, 0, &[0; BLOCK_SIZE * 2]).unwrap();
+
+        let inode = fs.inode(id).unwrap();
+
+        assert_eq!(inode.size(), BLOCK_SIZE as u64 * 2);
+        assert!(inode.reference(0).unwrap().is_zero());
+        assert!(inode.reference(1).unwrap().is_zero());
+
+        let mut output = [42; BLOCK_SIZE * 2];
+
+        fs.read(id, 0, &mut output).unwrap();
+
+        assert_eq!(output, [0; BLOCK_SIZE * 2]);
+    }
+
+    #[test]
+    fn compresses_multiple_blocks_into_one_page() {
+        let mut blocks = [[0; BLOCK_SIZE]; 5];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        let input = [42; BLOCK_SIZE * 4];
+        let mut output = [0; BLOCK_SIZE * 4];
+
+        fs.write(id, 0, &input).unwrap();
+        fs.read(id, 0, &mut output).unwrap();
+
+        assert_eq!(input, output);
+
+        let inode = fs.inode(id).unwrap();
+        let address = inode.block(0).unwrap();
+
+        for index in 0..4 {
+            let reference = inode.reference(index).unwrap();
+
+            assert_eq!(reference.encoding(), Encoding::Rle);
+            assert_eq!(reference.address(), Some(address));
+        }
+    }
+
+    #[test]
+    fn persists_mixed_physical_representations() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        let raw: [u8; BLOCK_SIZE] = core::array::from_fn(|index| index as u8);
+
+        fs.write(id, 0, &raw).unwrap();
+        fs.write(id, BLOCK_SIZE as u64, &[42; BLOCK_SIZE]).unwrap();
+        fs.write(id, BLOCK_SIZE as u64 * 2, &[0; BLOCK_SIZE])
+            .unwrap();
+
+        fs.flush().unwrap();
+
+        let mut fs = Filesystem::open(fs.into_device()).unwrap();
+        let inode = fs.inode(id).unwrap();
+
+        assert_eq!(inode.reference(0).unwrap().encoding(), Encoding::Raw);
+        assert_eq!(inode.reference(1).unwrap().encoding(), Encoding::Rle);
+        assert_eq!(inode.reference(2).unwrap().encoding(), Encoding::Zero);
+
+        let mut output = [0; BLOCK_SIZE * 3];
+
+        fs.read(id, 0, &mut output).unwrap();
+
+        assert_eq!(&output[..BLOCK_SIZE], &raw);
+        assert_eq!(&output[BLOCK_SIZE..BLOCK_SIZE * 2], &[42; BLOCK_SIZE]);
+        assert_eq!(&output[BLOCK_SIZE * 2..], &[0; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn transitions_between_physical_representations() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        let raw: [u8; BLOCK_SIZE] = core::array::from_fn(|index| index as u8);
+
+        let mut output = [0; BLOCK_SIZE];
+
+        fs.write(id, 0, &raw).unwrap();
+
+        let inode = fs.inode(id).unwrap();
+        let raw_address = inode.block(0).unwrap();
+
+        assert_eq!(inode.reference(0).unwrap().encoding(), Encoding::Raw);
+
+        fs.write(id, 0, &[42; BLOCK_SIZE]).unwrap();
+
+        let inode = fs.inode(id).unwrap();
+        let packed_address = inode.block(0).unwrap();
+
+        assert_eq!(inode.reference(0).unwrap().encoding(), Encoding::Rle);
+
+        assert!(
+            !fs.allocator
+                .is_allocated(&mut fs.device, raw_address)
+                .unwrap()
+        );
+
+        fs.read(id, 0, &mut output).unwrap();
+        assert_eq!(output, [42; BLOCK_SIZE]);
+
+        fs.write(id, 0, &[0; BLOCK_SIZE]).unwrap();
+
+        assert!(fs.inode(id).unwrap().reference(0).unwrap().is_zero());
+
+        assert!(
+            !fs.allocator
+                .is_allocated(&mut fs.device, packed_address)
+                .unwrap()
+        );
+
+        fs.read(id, 0, &mut output).unwrap();
+        assert_eq!(output, [0; BLOCK_SIZE]);
+
+        fs.write(id, 0, &raw).unwrap();
+
+        assert_eq!(
+            fs.inode(id).unwrap().reference(0).unwrap().encoding(),
+            Encoding::Raw
+        );
+
+        fs.read(id, 0, &mut output).unwrap();
+        assert_eq!(output, raw);
+    }
+
+    #[test]
+    fn overwriting_with_zeros_preserves_shared_payloads() {
+        let mut blocks = [[0; BLOCK_SIZE]; 5];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        fs.write(id, 0, &[1; BLOCK_SIZE]).unwrap();
+        fs.write(id, BLOCK_SIZE as u64, &[2; BLOCK_SIZE]).unwrap();
+
+        fs.write(id, 0, &[0; BLOCK_SIZE]).unwrap();
+
+        let inode = fs.inode(id).unwrap();
+
+        assert!(inode.reference(0).unwrap().is_zero());
+        assert_eq!(inode.reference(1).unwrap().encoding(), Encoding::Rle);
+
+        let mut output = [0; BLOCK_SIZE];
+
+        fs.read(id, BLOCK_SIZE as u64, &mut output).unwrap();
+
+        assert_eq!(output, [2; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn overwrites_raw_block_on_full_device() {
+        let mut blocks = [[0; BLOCK_SIZE]; 5];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        let first: [u8; BLOCK_SIZE] = core::array::from_fn(|index| index as u8);
+
+        let second: [u8; BLOCK_SIZE] = core::array::from_fn(|index| !(index as u8));
+
+        fs.write(id, 0, &first).unwrap();
+
+        let reference = fs.inode(id).unwrap().reference(0).unwrap();
+
+        fs.write(id, 0, &second).unwrap();
+
+        assert_eq!(fs.inode(id).unwrap().reference(0), Some(reference));
+
+        let mut output = [0; BLOCK_SIZE];
+
+        fs.read(id, 0, &mut output).unwrap();
+
+        assert_eq!(output, second);
     }
 }

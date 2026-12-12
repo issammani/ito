@@ -63,14 +63,20 @@ impl<D: BlockDevice> Filesystem<D> {
         match representation.encoding() {
             Encoding::Zero => Ok(BlockRef::zero()),
             Encoding::Rle if representation.size() <= PAYLOAD_CAPACITY => {
-                self.store_packed(inode, &encoded[..representation.size()])
+                let payload = &encoded[..representation.size()];
+
+                if previous.encoding() == Encoding::Rle && previous.length() == payload.len() {
+                    self.overwrite_packed(previous, payload)
+                } else {
+                    self.store_packed(inode, payload)
+                }
             }
             _ => self.store_raw(previous, block),
         }
     }
 
     /// Stores a dedicated raw block.
-    fn store_raw(
+    pub(super) fn store_raw(
         &mut self,
         previous: BlockRef,
         block: &Block,
@@ -95,6 +101,43 @@ impl<D: BlockDevice> Filesystem<D> {
         }
 
         BlockRef::raw(address).ok_or(FilesystemError::InvalidReference)
+    }
+
+    /// Replaces a packed payload without changing its allocation.
+    fn overwrite_packed(
+        &mut self,
+        reference: BlockRef,
+        payload: &[u8],
+    ) -> Result<BlockRef, FilesystemError<D::Error>> {
+        let address = reference
+            .address()
+            .ok_or(FilesystemError::InvalidReference)?;
+
+        if payload.len() != reference.length() {
+            return Err(FilesystemError::InvalidReference);
+        }
+
+        let mut block = [0; BLOCK_SIZE];
+
+        self.device
+            .read_block(address, &mut block)
+            .map_err(FilesystemError::Device)?;
+
+        {
+            let page =
+                PackedPage::open(&mut block).map_err(|_| FilesystemError::InvalidReference)?;
+
+            page.read(reference.offset() as u16, reference.length() as u16)
+                .map_err(|_| FilesystemError::InvalidReference)?;
+        }
+
+        block[reference.offset()..reference.end()].copy_from_slice(payload);
+
+        self.device
+            .write_block(address, &block)
+            .map_err(FilesystemError::Device)?;
+
+        Ok(reference)
     }
 
     /// Stores a compressed payload in an inode's packed pages.
@@ -147,9 +190,7 @@ impl<D: BlockDevice> Filesystem<D> {
                     return Ok(reference);
                 }
                 Err(PackedError::OutOfSpace) => continue,
-                Err(_) => {
-                    return Err(FilesystemError::InvalidReference);
-                }
+                Err(_) => return Err(FilesystemError::InvalidReference),
             }
         }
 
@@ -362,5 +403,61 @@ mod tests {
             .unwrap();
 
         assert_ne!(first.address(), second.address());
+    }
+
+    #[test]
+    fn overwrites_packed_payload_without_changing_mapping() {
+        let mut blocks = [[0; BLOCK_SIZE]; 4];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        let mut inode = Inode::new(InodeKind::File);
+
+        let first = fs
+            .store_physical(&inode, BlockRef::zero(), &[1; BLOCK_SIZE])
+            .unwrap();
+
+        inode.set_reference(0, first).unwrap();
+
+        let second = fs.store_physical(&inode, first, &[2; BLOCK_SIZE]).unwrap();
+
+        assert_eq!(first, second);
+
+        let mut output = [0; BLOCK_SIZE];
+
+        fs.read_physical(second, &mut output).unwrap();
+
+        assert_eq!(output, [2; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn overwriting_packed_payload_preserves_neighbors() {
+        let mut blocks = [[0; BLOCK_SIZE]; 4];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        let mut inode = Inode::new(InodeKind::File);
+
+        let first = fs
+            .store_physical(&inode, BlockRef::zero(), &[1; BLOCK_SIZE])
+            .unwrap();
+
+        inode.set_reference(0, first).unwrap();
+
+        let second = fs
+            .store_physical(&inode, BlockRef::zero(), &[2; BLOCK_SIZE])
+            .unwrap();
+
+        inode.set_reference(1, second).unwrap();
+
+        let replacement = fs.store_physical(&inode, first, &[3; BLOCK_SIZE]).unwrap();
+
+        assert_eq!(replacement, first);
+
+        let mut output = [0; BLOCK_SIZE];
+
+        fs.read_physical(replacement, &mut output).unwrap();
+        assert_eq!(output, [3; BLOCK_SIZE]);
+
+        fs.read_physical(second, &mut output).unwrap();
+        assert_eq!(output, [2; BLOCK_SIZE]);
     }
 }

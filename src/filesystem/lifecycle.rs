@@ -14,7 +14,6 @@ impl<D: BlockDevice> Filesystem<D> {
     ///
     /// Existing filesystem metadata is overwritten.
     pub fn format(mut device: D) -> Result<Self, FilesystemError<D::Error>> {
-        // Validate capacity before modifying the device.
         Allocator::open(&device)?;
 
         let allocator = Allocator::format(&mut device)?;
@@ -81,7 +80,7 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(FilesystemError::RemoveRoot);
         }
 
-        let inode = self.inode(id)?;
+        let mut inode = self.inode(id)?;
 
         if inode.kind() == InodeKind::Directory && inode.size() != 0 {
             return Err(FilesystemError::DirectoryNotEmpty);
@@ -89,50 +88,62 @@ impl<D: BlockDevice> Filesystem<D> {
 
         self.validate_references(id, &inode)?;
 
-        for index in 0..MAX_BLOCKS {
-            if let Some(block) = inode.block(index) {
-                self.allocator.free(&mut self.device, block)?;
-            }
-        }
+        self.shrink_data(id, &mut inode, 0)?;
 
         self.allocator.free(&mut self.device, id)?;
 
         Ok(())
     }
 
-    /// Validates all block references before modifying allocation state.
+    /// Validates all physical references belonging to an inode.
     pub(super) fn validate_references(
         &mut self,
         id: InodeId,
         inode: &Inode,
     ) -> Result<(), FilesystemError<D::Error>> {
         let logical_blocks = inode.size().div_ceil(BLOCK_SIZE as u64) as usize;
+        let mut decoded = [0; BLOCK_SIZE];
 
         for index in 0..MAX_BLOCKS {
             let reference = inode
                 .reference(index)
                 .ok_or(FilesystemError::InvalidReference)?;
 
-            let Some(block) = reference.address() else {
+            let Some(address) = reference.address() else {
                 continue;
             };
 
-            if reference.encoding() != Encoding::Raw
-                || index >= logical_blocks
-                || block == id
-                || block == self.root
-                || block < self.allocator.data_start()
-                || block >= self.block_count()
+            if index >= logical_blocks
+                || address == id
+                || address == self.root
+                || address < self.allocator.data_start()
+                || address >= self.block_count()
             {
                 return Err(FilesystemError::InvalidReference);
             }
 
-            if self.allocator.kind(&mut self.device, block)? != Some(BlockKind::Raw) {
+            let expected = match reference.encoding() {
+                Encoding::Raw => BlockKind::Raw,
+                Encoding::Rle if inode.kind() == InodeKind::File => BlockKind::Packed,
+                _ => return Err(FilesystemError::InvalidReference),
+            };
+
+            if self.allocator.kind(&mut self.device, address)? != Some(expected) {
                 return Err(FilesystemError::InvalidReference);
             }
 
-            if (0..index).any(|previous| inode.block(previous) == Some(block)) {
-                return Err(FilesystemError::InvalidReference);
+            for previous in 0..index {
+                let other = inode
+                    .reference(previous)
+                    .ok_or(FilesystemError::InvalidReference)?;
+
+                if reference.overlaps(&other) {
+                    return Err(FilesystemError::InvalidReference);
+                }
+            }
+
+            if reference.encoding() == Encoding::Rle {
+                self.read_physical(reference, &mut decoded)?;
             }
         }
 
@@ -258,5 +269,69 @@ mod tests {
             fs.allocator.kind(&mut fs.device, physical).unwrap(),
             Some(BlockKind::Raw)
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_packed_references() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        fs.write(id, 0, &[42; BLOCK_SIZE]).unwrap();
+
+        let mut inode = fs.inode(id).unwrap();
+        let reference = inode.reference(0).unwrap();
+
+        inode.set_reference(1, reference).unwrap();
+        inode.set_size(BLOCK_SIZE as u64 * 2).unwrap();
+        inode.write(&mut fs.device, id).unwrap();
+
+        assert_eq!(
+            fs.read(id, 0, &mut [0]),
+            Err(FilesystemError::InvalidReference)
+        );
+
+        assert_eq!(fs.remove(id), Err(FilesystemError::InvalidReference));
+    }
+
+    #[test]
+    fn rejects_invalid_packed_page() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        fs.write(id, 0, &[42; BLOCK_SIZE]).unwrap();
+
+        let address = fs.inode(id).unwrap().block(0).unwrap();
+
+        fs.device.write_block(address, &[0; BLOCK_SIZE]).unwrap();
+
+        assert_eq!(
+            fs.read(id, 0, &mut [0]),
+            Err(FilesystemError::InvalidReference)
+        );
+
+        assert_eq!(fs.remove(id), Err(FilesystemError::InvalidReference));
+    }
+
+    #[test]
+    fn reclaims_shared_packed_page_on_removal() {
+        let mut blocks = [[0; BLOCK_SIZE]; 5];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        fs.write(id, 0, &[42; BLOCK_SIZE * 3]).unwrap();
+
+        let inode = fs.inode(id).unwrap();
+        let address = inode.block(0).unwrap();
+
+        assert_eq!(inode.block(1), Some(address));
+        assert_eq!(inode.block(2), Some(address));
+
+        fs.remove(id).unwrap();
+
+        assert!(!fs.allocator.is_allocated(&mut fs.device, address).unwrap());
+
+        assert!(!fs.allocator.is_allocated(&mut fs.device, id).unwrap());
     }
 }
