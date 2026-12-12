@@ -32,6 +32,7 @@ pub mod packed;
 pub mod superblock;
 pub mod tracking;
 pub mod transaction;
+pub mod volume;
 
 #[cfg(feature = "std")]
 pub mod file;
