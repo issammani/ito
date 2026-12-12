@@ -2,8 +2,8 @@
 
 use crate::block::BlockDevice;
 use crate::directory::{DirectoryEntry, ENTRY_SIZE};
-use crate::error::FilesystemError;
-use crate::inode::{Inode, InodeId, InodeKind};
+use crate::error::{AllocatorError, FilesystemError};
+use crate::inode::{Inode, InodeId, InodeKind, MAX_FILE_SIZE};
 
 use super::Filesystem;
 
@@ -27,16 +27,31 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(FilesystemError::AlreadyExists);
         }
 
+        let offset = directory.size();
+
+        if offset + ENTRY_BYTES > MAX_FILE_SIZE {
+            return Err(FilesystemError::FileTooLarge);
+        }
+
         let id = self.create(kind)?;
         let entry = DirectoryEntry::new(id, name).ok_or(FilesystemError::InvalidName)?;
 
-        let offset = directory.size();
+        match self.write_data(parent, &mut directory, offset, &entry.encode()) {
+            Ok(_) => Ok(id),
+            Err(error) => {
+                // An allocation failure occurs before the entry is written.
+                // Directory entries never cross physical block boundaries.
+                if matches!(
+                    error,
+                    FilesystemError::Allocator(AllocatorError::OutOfSpace)
+                ) {
+                    self.remove(id)?;
+                }
 
-        // On an ambiguous storage failure, retain the child inode.
-        // Releasing it could leave a dangling directory reference.
-        self.write_data(parent, &mut directory, offset, &entry.encode())?;
-
-        Ok(id)
+                // Retain the inode on ambiguous storage failures.
+                Err(error)
+            }
+        }
     }
 
     /// Looks up a named object inside a directory.
@@ -323,5 +338,131 @@ mod tests {
         fs.read(id, 0, &mut output).unwrap();
 
         assert_eq!(&output, b"ito");
+    }
+
+    #[test]
+    fn reclaims_inode_when_directory_is_out_of_space() {
+        let mut blocks = [[0; BLOCK_SIZE]; 4];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let root = fs.root();
+
+        for _ in 0..4 {
+            assert_eq!(
+                fs.create_entry(root, "file", InodeKind::File),
+                Err(FilesystemError::Allocator(AllocatorError::OutOfSpace))
+            );
+
+            assert_eq!(fs.entry_count(root), Ok(0));
+        }
+
+        // The only available block must still be free.
+        let id = fs.create(InodeKind::File).unwrap();
+
+        assert_eq!(fs.inode(id).unwrap().size(), 0);
+    }
+
+    #[test]
+    fn reclaims_storage_across_repeated_operations() {
+        let mut blocks = [[0; BLOCK_SIZE]; 6];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+
+        for _ in 0..32 {
+            let id = fs.create_path("/file", InodeKind::File).unwrap();
+
+            fs.write(id, 0, b"ito").unwrap();
+            fs.remove_path("/file").unwrap();
+
+            assert_eq!(fs.entry_count(fs.root()), Ok(0));
+        }
+    }
+
+    #[test]
+    fn compacts_directory_across_block_boundaries() {
+        let mut blocks = [[0; BLOCK_SIZE]; 32];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let root = fs.root();
+
+        let names = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+        ];
+
+        for name in names {
+            fs.create_entry(root, name, InodeKind::File).unwrap();
+        }
+
+        let inode = fs.inode(root).unwrap();
+        let trailing = inode.block(1).unwrap();
+        let last = fs.lookup(root, "q").unwrap();
+
+        fs.remove_entry(root, "a").unwrap();
+
+        let inode = fs.inode(root).unwrap();
+
+        assert_eq!(inode.size(), BLOCK_SIZE as u64);
+        assert_eq!(inode.block(1), None);
+        assert_eq!(fs.entry_count(root), Ok(16));
+        assert_eq!(fs.lookup(root, "q"), Ok(last));
+        assert_eq!(fs.entry(root, 0).unwrap().unwrap().id(), last);
+
+        assert!(!fs.allocator.is_allocated(&mut fs.device, trailing).unwrap());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn persists_filesystem_on_disk() {
+        use crate::file::FileDevice;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let path =
+            std::env::temp_dir().join(std::format!("ito-{}-{timestamp}.img", std::process::id()));
+
+        {
+            let device = FileDevice::create(&path, 32).unwrap();
+            let mut fs = Filesystem::format(device).unwrap();
+
+            fs.create_path("/docs", InodeKind::Directory).unwrap();
+
+            let id = fs.create_path("/docs/file", InodeKind::File).unwrap();
+
+            fs.write(id, 0, b"hello").unwrap();
+            fs.write(id, BLOCK_SIZE as u64 * 2, b"ito").unwrap();
+            fs.flush().unwrap();
+        }
+
+        {
+            let device = FileDevice::open(&path).unwrap();
+            let mut fs = Filesystem::open(device).unwrap();
+            let id = fs.resolve("/docs/file").unwrap();
+
+            let mut output = [0; 5];
+
+            assert_eq!(fs.read(id, 0, &mut output).unwrap(), 5);
+            assert_eq!(&output, b"hello");
+
+            assert_eq!(fs.read(id, BLOCK_SIZE as u64, &mut output).unwrap(), 5);
+            assert_eq!(output, [0; 5]);
+
+            assert_eq!(fs.read(id, BLOCK_SIZE as u64 * 2, &mut output).unwrap(), 3);
+            assert_eq!(&output[..3], b"ito");
+
+            fs.remove_path("/docs/file").unwrap();
+            fs.remove_path("/docs").unwrap();
+            fs.flush().unwrap();
+        }
+
+        {
+            let device = FileDevice::open(&path).unwrap();
+            let mut fs = Filesystem::open(device).unwrap();
+
+            assert_eq!(fs.entry_count(fs.root()).unwrap(), 0);
+        }
+
+        fs::remove_file(path).unwrap();
     }
 }

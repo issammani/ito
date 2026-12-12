@@ -1,7 +1,7 @@
 //! Filesystem and inode lifecycle operations.
 
 use crate::allocator::Allocator;
-use crate::block::BlockDevice;
+use crate::block::{BLOCK_SIZE, BlockDevice};
 use crate::error::FilesystemError;
 use crate::inode::{Inode, InodeId, InodeKind, MAX_BLOCKS};
 use crate::superblock::Superblock;
@@ -52,6 +52,8 @@ impl<D: BlockDevice> Filesystem<D> {
             return Err(FilesystemError::InvalidRoot);
         }
 
+        filesystem.validate_references(root, &inode)?;
+
         Ok(filesystem)
     }
 
@@ -101,12 +103,15 @@ impl<D: BlockDevice> Filesystem<D> {
         id: InodeId,
         inode: &Inode,
     ) -> Result<(), FilesystemError<D::Error>> {
+        let logical_blocks = inode.size().div_ceil(BLOCK_SIZE as u64) as usize;
+
         for index in 0..MAX_BLOCKS {
             let Some(block) = inode.block(index) else {
                 continue;
             };
 
-            if block == id
+            if index >= logical_blocks
+                || block == id
                 || block == self.root
                 || block < self.allocator.data_start()
                 || block >= self.block_count()
@@ -124,5 +129,51 @@ impl<D: BlockDevice> Filesystem<D> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryDevice;
+
+    #[test]
+    fn rejects_references_beyond_logical_size() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let id = fs.create(InodeKind::File).unwrap();
+
+        let physical = fs.allocator.allocate(&mut fs.device).unwrap();
+
+        let mut inode = fs.inode(id).unwrap();
+        inode.set_block(1, Some(physical)).unwrap();
+        inode.set_size(1).unwrap();
+        inode.write(&mut fs.device, id).unwrap();
+
+        assert_eq!(
+            fs.read(id, 0, &mut [0]),
+            Err(FilesystemError::InvalidReference)
+        );
+
+        assert_eq!(fs.remove(id), Err(FilesystemError::InvalidReference));
+
+        assert!(fs.allocator.is_allocated(&mut fs.device, physical).unwrap());
+    }
+
+    #[test]
+    fn rejects_corrupted_root_on_open() {
+        let mut blocks = [[0; BLOCK_SIZE]; 8];
+        let mut fs = Filesystem::format(MemoryDevice::new(&mut blocks)).unwrap();
+        let root = fs.root();
+
+        let mut inode = fs.inode(root).unwrap();
+        inode.set_block(0, Some(root)).unwrap();
+        inode.set_size(BLOCK_SIZE as u64).unwrap();
+        inode.write(&mut fs.device, root).unwrap();
+
+        assert!(matches!(
+            Filesystem::open(fs.into_device()),
+            Err(FilesystemError::InvalidReference)
+        ));
     }
 }
