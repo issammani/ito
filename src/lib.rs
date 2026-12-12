@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod allocator;
 pub mod block;
+pub mod block_ref;
 pub mod directory;
 pub mod encoding;
 pub mod entropy;
